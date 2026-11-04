@@ -8,6 +8,7 @@ import {
   newRequestId,
   nowMs,
   type AppConfig,
+  type BackendConfig,
   type ModelConfig,
   type ModelKind,
 } from '@aya/core';
@@ -19,8 +20,17 @@ import type { StatsStore } from '../stats/store.js';
 import { VoiceStore } from '../voices/store.js';
 import type { AuthManager } from './auth.js';
 import { SessionStore, sessionCookie, sessionCookieHeader } from './sessions.js';
-import { forward, forwardCli } from '../proxy/forwarder.js';
-import { peekRequest } from '../proxy/peek.js';
+import { forward, forwardCli, readAll, type ForwardContext } from '../proxy/forwarder.js';
+import { peekRequest, type PeekedRequest } from '../proxy/peek.js';
+import {
+  TTS_PATHS,
+  shapeFromJson,
+  shapeFromQuery,
+  synthPeeked,
+  ttsUpstreamPath,
+  withTtsModel,
+  type TtsShape,
+} from '../proxy/tts.js';
 import {
   querySummary,
   querySeries,
@@ -61,6 +71,14 @@ const ENDPOINT_BY_PATH: Record<string, string> = {
   '/v1/audio/speech': 'tts',
   // llama.cpp TypeSafe-compatible System One API（决策模型，非流式）
   '/v1/systemone': 'systemone',
+};
+
+/**
+ * 落统计时按路径标 endpoint（含 /tts：它由专用路由注册，不在这张通用 POST 转发表里）。
+ */
+const ENDPOINT_LABEL_BY_PATH: Record<string, string> = {
+  ...ENDPOINT_BY_PATH,
+  ...Object.fromEntries(TTS_PATHS.map((p) => [p, 'tts'])),
 };
 
 /**
@@ -133,6 +151,26 @@ function parseMultipart(
   });
 }
 
+/**
+ * /tts 的路由目标。llama.cpp 的 /tts 请求体里没有 model（一个实例只挂一个 TTS 模型），
+ * 网关要路由，故依次取：请求体 / multipart 字段里的 model → ?model= → kind=tts 中标了 default 的模型。
+ * 三者都没有时直接 400 并写清怎么改——比把一份没有 model 的请求丢给上游更有用。
+ */
+function resolveTtsTarget(
+  router: import('@aya/core').ModelRouter,
+  modelName: string | undefined,
+): { model: ModelConfig; backend: BackendConfig } {
+  if (modelName) return router.route(modelName, 'tts');
+  const def = router.defaultModelForKind('tts');
+  if (!def) {
+    throw AyaErrors.missingModel(
+      'missing "model": put it in the request body or ?model=, ' +
+        'or mark one kind=tts model with "default: true" in config',
+    );
+  }
+  return { model: def, backend: router.resolveBackend(def.backend) };
+}
+
 /** 未进入转发的拦截请求（鉴权失败 / 缺 model / 路由失败 / peek 失败）也写入统计，看板可查 */
 function recordRejected(o: {
   deps: AppDeps;
@@ -191,28 +229,47 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
 
   // —— 鉴权 preHandler（失败抛错，由全局 error handler 序列化）——
   // 注意：本 Fastify 版本下同步 preHandler 会挂起，必须 async
-  // 放行条件（任一）：Bearer API Key 命中（api_keys 非空时）；有效登录会话（ui_auth 配置时）；
-  // 两者都未配置 → 全放行（本地默认）。
-  const guard = async (req: FastifyRequest): Promise<void> => {
-    const keyId = deps.auth.enabled ? deps.auth.authenticate(req.headers.authorization) : undefined;
-    if (keyId) {
-      (req as FastifyRequest & { keyId?: string }).keyId = keyId;
-      return;
-    }
+  // 两套凭据各管一面，凭据不互用：
+  //   API Key  → 数据面 /v1/*（后端 / SDK 的模型调用）。api_keys 未配置 = 数据面放开（本地默认）。
+  //   登录会话 → 管理面 /api/v1/*（前端看板）。ui_auth 未配置时管理面退回 API Key，两者都没配才放开。
+  // 于是：拿不到 Cookie 的 API 客户端永远不会被要求「先登录」（配 Key 或留空即可）；
+  //       看板的 401 恒为 session_expired，前端据此弹登录页；拿 Key 撞管理面会得到一句明说的 401。
+  function reject(req: FastifyRequest, err: AyaError): never {
+    recordRejected({
+      deps, req, endpoint: ENDPOINT_LABEL_BY_PATH[req.url.split('?')[0]!] ?? req.url,
+      err, tsStart: nowMs(),
+    });
+    throw err;
+  }
+
+  /** 数据面：只认 Bearer API Key；`api_keys` 未配置即放行（登录会话不参与 API 鉴权） */
+  const guardApi = async (req: FastifyRequest): Promise<void> => {
+    if (!deps.auth.enabled) return;
+    const keyId = deps.auth.authenticate(req.headers.authorization);
+    if (!keyId) reject(req, AyaErrors.invalidApiKey());
+    (req as FastifyRequest & { keyId?: string }).keyId = keyId;
+  };
+
+  /**
+   * 管理面：配了 ui_auth 就只认登录会话（Bearer Key 不算登录，两面凭据不互用）；
+   * 没配 ui_auth 时退回 API Key；两者都没配 → 放行（本地默认）。
+   */
+  const guardUi = async (req: FastifyRequest): Promise<void> => {
     if (deps.sessions.enabled) {
       const user = deps.sessions.verify(sessionCookie(req));
       if (user) {
         (req as FastifyRequest & { keyId?: string }).keyId = `ui:${user}`;
         return;
       }
+      reject(req, AyaErrors.sessionExpired(req.headers.authorization !== undefined));
     }
-    if (!deps.auth.enabled && !deps.sessions.enabled) return;
-    const err = deps.sessions.enabled ? AyaErrors.sessionExpired() : AyaErrors.invalidApiKey();
-    recordRejected({
-      deps, req, endpoint: ENDPOINT_BY_PATH[req.url.split('?')[0]!] ?? req.url,
-      err, tsStart: nowMs(),
-    });
-    throw err;
+    const keyId = deps.auth.authenticate(req.headers.authorization);
+    if (keyId) {
+      (req as FastifyRequest & { keyId?: string }).keyId = keyId;
+      return;
+    }
+    if (!deps.auth.enabled) return;
+    reject(req, AyaErrors.invalidApiKey());
   };
 
   // —— 健康检查（不鉴权）——
@@ -269,7 +326,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // 当前身份：guard 鉴权；返回是否启用登录与用户名（前端启动时探测）
-  app.get('/api/v1/auth/me', { preHandler: guard }, async (req) => {
+  app.get('/api/v1/auth/me', { preHandler: guardUi }, async (req) => {
     const keyId = (req as FastifyRequest & { keyId?: string }).keyId;
     return {
       ui_auth: deps.sessions.enabled,
@@ -279,7 +336,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— /v1/models ——
-  app.get('/v1/models', { preHandler: guard }, async () => {
+  app.get('/v1/models', { preHandler: guardApi }, async () => {
     const router = deps.router();
     return {
       object: 'list',
@@ -297,89 +354,95 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     };
   });
 
-  // —— /v1/audio/voices —— 自定义音色（OpenAI custom voices 风格）
+  // —— 自定义音色（OpenAI custom voices 风格）——
   // 上传音频样本作为音色；/v1/audio/speech 的 voice 参数传音色 id（或 name）即克隆该音色。
-  app.post('/v1/audio/voices', { preHandler: guard }, async (req, reply) => {
-    try {
-      const parsed = await parseMultipart(req, deps.config().proxy.max_upload_bytes);
-      const name = parsed.fields.name?.trim();
-      if (!name) throw AyaErrors.invalidRequest('missing "name" field', 'name');
-      if (!parsed.file || parsed.file.buf.length === 0) {
-        throw AyaErrors.invalidRequest('missing "audio_sample" file part', 'audio_sample');
-      }
-      const v = deps.voices.create(name, parsed.file.buf, {
-        filename: parsed.file.filename,
-        contentType: parsed.file.mimeType,
-        consent: parsed.fields.consent,
-      });
-      reply.code(201);
-      return VoiceStore.toObject(v);
-    } catch (err) {
-      sendError(reply, err);
-    }
-  });
-
-  app.get('/v1/audio/voices', { preHandler: guard }, async () => ({
-    object: 'list',
-    data: deps.voices.list().map(VoiceStore.toObject),
-  }));
-
-  // 样本文件下载（前端试听用）：?sample=1 返回音频本体
-  app.get<{ Params: { id: string }; Querystring: { sample?: string } }>(
-    '/v1/audio/voices/:id',
-    { preHandler: guard },
-    async (req, reply) => {
-      const v = deps.voices.get(req.params.id);
-      if (!v) throw AyaErrors.voiceNotFound(req.params.id);
-      if (req.query.sample === '1') {
-        const buf = readFileSync(v.path);
-        const extType: Record<string, string> = {
-          '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.flac': 'audio/flac',
-          '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.m4a': 'audio/mp4',
-          '.aac': 'audio/aac', '.webm': 'audio/webm',
-        };
-        const ctype =
-          v.content_type && v.content_type !== 'application/octet-stream'
-            ? v.content_type
-            : extType[path.extname(v.path).toLowerCase()] ?? 'application/octet-stream';
-        reply
-          .code(200)
-          .header('content-type', ctype)
-          .header('content-length', buf.length)
-          .send(buf);
-        return;
-      }
-      return VoiceStore.toObject(v);
-    },
-  );
-
-  app.post<{ Params: { id: string } }>('/v1/audio/voices/:id', { preHandler: guard }, async (req) => {
-    // 全局透传解析器把 body 留成原始流，这里自行缓冲 JSON
-    const chunks: Buffer[] = [];
-    for await (const c of req.raw) chunks.push(c as Buffer);
-    let body: { name?: string } = {};
-    if (chunks.length) {
+  // 双挂载，逻辑同一份：/v1/audio/voices*（数据面，API Key）与 /api/v1/voices*（管理面，登录会话）。
+  // 音色是网关侧存的资源、增删改属管理动作，而看板只有 Cookie 拿不到 Key，故前端走 /api/v1 这一份。
+  function registerVoiceRoutes(prefix: string, guard: (req: FastifyRequest) => Promise<void>): void {
+    app.post(prefix, { preHandler: guard }, async (req, reply) => {
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch {
-        throw AyaErrors.invalidRequest('request body must be JSON');
+        const parsed = await parseMultipart(req, deps.config().proxy.max_upload_bytes);
+        const name = parsed.fields.name?.trim();
+        if (!name) throw AyaErrors.invalidRequest('missing "name" field', 'name');
+        if (!parsed.file || parsed.file.buf.length === 0) {
+          throw AyaErrors.invalidRequest('missing "audio_sample" file part', 'audio_sample');
+        }
+        const v = deps.voices.create(name, parsed.file.buf, {
+          filename: parsed.file.filename,
+          contentType: parsed.file.mimeType,
+          consent: parsed.fields.consent,
+        });
+        reply.code(201);
+        return VoiceStore.toObject(v);
+      } catch (err) {
+        sendError(reply, err);
       }
-    }
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    if (!name) throw AyaErrors.invalidRequest('missing "name" in body', 'name');
-    if (!deps.voices.rename(req.params.id, name)) throw AyaErrors.voiceNotFound(req.params.id);
-    return VoiceStore.toObject(deps.voices.get(req.params.id)!);
-  });
+    });
 
-  app.delete<{ Params: { id: string } }>('/v1/audio/voices/:id', { preHandler: guard }, async (req) => {
-    if (req.raw.readable) req.raw.resume(); // 透传解析器留下的原始流
-    if (!deps.voices.remove(req.params.id)) throw AyaErrors.voiceNotFound(req.params.id);
-    return { id: req.params.id, object: 'audio.voice', deleted: true };
-  });
+    app.get(prefix, { preHandler: guard }, async () => ({
+      object: 'list',
+      data: deps.voices.list().map(VoiceStore.toObject),
+    }));
+
+    // 样本文件下载（试听用）：?sample=1 返回音频本体
+    app.get<{ Params: { id: string }; Querystring: { sample?: string } }>(
+      `${prefix}/:id`,
+      { preHandler: guard },
+      async (req, reply) => {
+        const v = deps.voices.get(req.params.id);
+        if (!v) throw AyaErrors.voiceNotFound(req.params.id);
+        if (req.query.sample === '1') {
+          const buf = readFileSync(v.path);
+          const extType: Record<string, string> = {
+            '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.flac': 'audio/flac',
+            '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.m4a': 'audio/mp4',
+            '.aac': 'audio/aac', '.webm': 'audio/webm',
+          };
+          const ctype =
+            v.content_type && v.content_type !== 'application/octet-stream'
+              ? v.content_type
+              : extType[path.extname(v.path).toLowerCase()] ?? 'application/octet-stream';
+          reply
+            .code(200)
+            .header('content-type', ctype)
+            .header('content-length', buf.length)
+            .send(buf);
+          return;
+        }
+        return VoiceStore.toObject(v);
+      },
+    );
+
+    app.post<{ Params: { id: string } }>(`${prefix}/:id`, { preHandler: guard }, async (req) => {
+      // 全局透传解析器把 body 留成原始流，这里自行缓冲 JSON
+      const chunks: Buffer[] = [];
+      for await (const c of req.raw) chunks.push(c as Buffer);
+      let body: { name?: string } = {};
+      if (chunks.length) {
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        } catch {
+          throw AyaErrors.invalidRequest('request body must be JSON');
+        }
+      }
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) throw AyaErrors.invalidRequest('missing "name" in body', 'name');
+      if (!deps.voices.rename(req.params.id, name)) throw AyaErrors.voiceNotFound(req.params.id);
+      return VoiceStore.toObject(deps.voices.get(req.params.id)!);
+    });
+
+    app.delete<{ Params: { id: string } }>(`${prefix}/:id`, { preHandler: guard }, async (req) => {
+      if (req.raw.readable) req.raw.resume(); // 透传解析器留下的原始流
+      if (!deps.voices.remove(req.params.id)) throw AyaErrors.voiceNotFound(req.params.id);
+      return { id: req.params.id, object: 'audio.voice', deleted: true };
+    });
+  }
+  registerVoiceRoutes('/v1/audio/voices', guardApi);
+  registerVoiceRoutes('/api/v1/voices', guardUi);
 
   // —— /v1/* 转发路由 ——
   for (const [path, endpoint] of Object.entries(ENDPOINT_BY_PATH)) {
-    app.post(path, { preHandler: guard }, async (req, reply) => {
+    app.post(path, { preHandler: guardApi /* /v1/* 转发 + /tts 别名：数据面 */ }, async (req, reply) => {
       const keyId = (req as FastifyRequest & { keyId?: string }).keyId;
       const tsStart = nowMs();
       let peekedModel: string | undefined;
@@ -427,13 +490,89 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     });
   }
 
+  // —— /tts：llama.cpp 原生语音合成 + ?input= 查询串形态 ——
+  //   POST /tts   {"input":"要念的话","voice":"…","lang":"zh","response_format":"wav",…}
+  //               （也接受 prompt/text 别名与 multipart：input + speaker_ref 文件）
+  //   GET  /tts?input=要念的话[&model=…][&voice=…][&lang=…][&response_format=…]
+  //               —— 一行 curl / 浏览器直接取回语音文件（网关把查询串拼成上面的 JSON 体下发）
+  // 响应是上游返回的音频字节（audio/wav 等）原样透传；GET 形态额外带 Content-Disposition 便于存盘。
+  const ttsRoute = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    const keyId = (req as FastifyRequest & { keyId?: string }).keyId;
+    const tsStart = nowMs();
+    const pcfg = deps.config().proxy;
+    const q = (req.query ?? {}) as Record<string, string | undefined>;
+    const contentType = String(req.headers['content-type'] ?? '');
+    let shape: TtsShape | undefined;
+    let peeked: PeekedRequest | undefined;
+    let routedModel: string | undefined;
+    let routedBackend: string | undefined;
+    let enteredForward = false;
+    try {
+      if (req.method === 'GET') {
+        shape = shapeFromQuery(q);
+        peeked = synthPeeked(shape);
+      } else if (contentType.startsWith('multipart/')) {
+        // multipart：model 从字段窥探，请求体（含 speaker_ref 文件）原样流给 HTTP 上游
+        peeked = await peekRequest(req.raw, contentType, {
+          maxRawBytes: pcfg.log_raw_on_error ? pcfg.raw_log_max_bytes : 0,
+        });
+        if (!peeked.model && q.model) peeked.model = q.model;
+      } else {
+        // JSON / 裸文本：缓冲后整形——补 model、input 别名归一、speaker_ref_b64 解出字节
+        shape = shapeFromJson(await readAll(req.raw, pcfg.max_upload_bytes), q);
+        peeked = synthPeeked(shape);
+      }
+      const { model, backend } = resolveTtsTarget(deps.router(), shape?.model ?? peeked?.model);
+      routedModel = model.name;
+      routedBackend = backend.name;
+      if (shape) {
+        // 请求体没带 model 时补上兜底选中的名字，再据此重造下发流
+        shape = withTtsModel(shape, model.name);
+        peeked = synthPeeked(shape);
+      }
+      const ctx: ForwardContext = {
+        req, reply, endpoint: 'tts',
+        manager: deps.manager, stats: deps.stats, proxyCfg: pcfg, keyId,
+        voices: deps.voices,
+        ttsNative: true,
+        // cli 后端不起 HTTP，路径无意义；HTTP 上游按 backend.endpoint_paths.tts 定位
+        upstreamPath: backend.type === 'cli' ? undefined : ttsUpstreamPath(backend),
+        // 网关重写过请求体（GET 形态客户端根本没有 body）：方法 / 类型 / 长度按合成结果下发
+        rewrite: shape && {
+          method: 'POST',
+          contentType: 'application/json',
+          contentLength: Buffer.byteLength(shape.body),
+        },
+      };
+      enteredForward = true;
+      if (backend.type === 'cli') {
+        await forwardCli(ctx, model, backend, peeked);
+      } else {
+        await forward(ctx, model, backend, peeked);
+      }
+    } catch (err) {
+      if (!enteredForward) {
+        recordRejected({
+          deps, req, endpoint: 'tts', keyId,
+          model: routedModel ?? shape?.model, backend: routedBackend, err, tsStart,
+          reqRaw: pcfg.log_raw_on_error ? peeked?.rawHead?.slice(0, pcfg.raw_log_max_bytes) : undefined,
+        });
+      }
+      sendError(reply, err);
+    }
+  };
+  for (const ttsPath of TTS_PATHS) {
+    app.get(ttsPath, { preHandler: guardApi }, ttsRoute);
+    app.post(ttsPath, { preHandler: guardApi }, ttsRoute);
+  }
+
   // ============ 管理 / 统计 API（/api/v1/*，鉴权同 /v1）============
 
-  app.get('/api/v1/backends', { preHandler: guard }, async () => ({
+  app.get('/api/v1/backends', { preHandler: guardUi }, async () => ({
     backends: deps.manager.allStatus(),
   }));
 
-  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/start', { preHandler: guard }, async (req, reply) => {
+  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/start', { preHandler: guardUi }, async (req, reply) => {
     try {
       await deps.manager.startBackend(req.params.name);
       return { backend: req.params.name, status: deps.manager.getRuntime(req.params.name)?.state };
@@ -442,7 +581,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     }
   });
 
-  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/stop', { preHandler: guard }, async (req, reply) => {
+  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/stop', { preHandler: guardUi }, async (req, reply) => {
     try {
       await deps.manager.stopBackend(req.params.name, 'manual');
       return { backend: req.params.name, status: deps.manager.getRuntime(req.params.name)?.state };
@@ -451,7 +590,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     }
   });
 
-  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/restart', { preHandler: guard }, async (req, reply) => {
+  app.post<{ Params: { name: string } }>('/api/v1/backends/:name/restart', { preHandler: guardUi }, async (req, reply) => {
     try {
       await deps.manager.restartBackend(req.params.name);
       return { backend: req.params.name, status: deps.manager.getRuntime(req.params.name)?.state };
@@ -463,7 +602,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   // —— 模型主动加载 / 卸载 ——
   app.post<{ Params: { name: string }; Querystring: { wait?: string; timeout_ms?: string } }>(
     '/api/v1/models/:name/load',
-    { preHandler: guard },
+    { preHandler: guardUi },
     async (req, reply) => {
       try {
         const wait = req.query.wait !== 'false';
@@ -479,7 +618,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
 
   app.post<{ Params: { name: string }; Querystring: { force?: string } }>(
     '/api/v1/models/:name/unload',
-    { preHandler: guard },
+    { preHandler: guardUi },
     async (req, reply) => {
       try {
         const r = await deps.unloadModel(req.params.name, req.query.force === 'true');
@@ -492,7 +631,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   );
 
   // —— 资源快照 ——
-  app.get('/api/v1/resources', { preHandler: guard }, async () => {
+  app.get('/api/v1/resources', { preHandler: guardUi }, async () => {
     const snap = deps.resources.snapshot();
     return {
       ts: snap.ts,
@@ -505,12 +644,12 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— 配置视角模型列表 ——
-  app.get('/api/v1/models', { preHandler: guard }, async () => ({
+  app.get('/api/v1/models', { preHandler: guardUi }, async () => ({
     models: deps.router().listModels(),
   }));
 
   // —— 配置热加载 ——
-  app.post('/api/v1/config/reload', { preHandler: guard }, async (req, reply) => {
+  app.post('/api/v1/config/reload', { preHandler: guardUi }, async (req, reply) => {
     try {
       const r = await deps.reloadConfig();
       reply.code(r.status);
@@ -523,14 +662,14 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   // —— 事件 ——
   app.get<{ Querystring: { backend?: string; limit?: string } }>(
     '/api/v1/events',
-    { preHandler: guard },
+    { preHandler: guardUi },
     async (req) => ({
       events: queryEvents(deps.store, { backend: req.query.backend, limit: Math.min(Number(req.query.limit ?? 100), 1000) }),
     }),
   );
 
   // —— 统计概览 ——
-  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/summary', { preHandler: guard }, async (req) => {
+  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/summary', { preHandler: guardUi }, async (req) => {
     const q = req.query;
     return querySummary(deps.store, {
       ...parseRange(q),
@@ -540,7 +679,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— 趋势序列 ——
-  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/series', { preHandler: guard }, async (req) => {
+  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/series', { preHandler: guardUi }, async (req) => {
     const q = req.query;
     const range = parseRange(q);
     const granularity = (q.granularity as Granularity) || autoGranularity(range.from, range.to);
@@ -553,7 +692,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— 请求明细 ——
-  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/requests', { preHandler: guard }, async (req) => {
+  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/requests', { preHandler: guardUi }, async (req) => {
     const q = req.query;
     return queryRequests(deps.store, {
       ...parseRange(q),
@@ -567,7 +706,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— 单请求详情 ——
-  app.get<{ Params: { id: string } }>('/api/v1/stats/requests/:id', { preHandler: guard }, async (req, reply) => {
+  app.get<{ Params: { id: string } }>('/api/v1/stats/requests/:id', { preHandler: guardUi }, async (req, reply) => {
     const detail = queryRequestDetail(deps.store, req.params.id);
     if (!detail) {
       reply.code(404).send(AyaErrors.modelNotFound(req.params.id).toJSON());
@@ -579,7 +718,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   // —— 清理过期请求明细 ——
   // body: { before: <epoch ms>, dry_run?: boolean }。dry_run 只返回将删条数（前端确认框用），
   // 实际删除同时按同一时间点清理 backend_events，与每日 retention 行为一致。
-  app.post('/api/v1/stats/requests/purge', { preHandler: guard }, async (req) => {
+  app.post('/api/v1/stats/requests/purge', { preHandler: guardUi }, async (req) => {
     // 全局透传解析器把 body 留成原始流，这里自行缓冲 JSON
     const chunks: Buffer[] = [];
     for await (const c of req.raw) chunks.push(c as Buffer);
@@ -608,7 +747,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— 后端维度统计 ——
-  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/backends', { preHandler: guard }, async (req) => ({
+  app.get<{ Querystring: Record<string, string> }>('/api/v1/stats/backends', { preHandler: guardUi }, async (req) => ({
     backends: queryBackendStats(deps.store, parseRange(req.query)),
   }));
 }

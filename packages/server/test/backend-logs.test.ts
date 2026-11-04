@@ -75,6 +75,20 @@ describe('后端日志归档', () => {
     expect(Buffer.byteLength(txt)).toBeLessThan(400);
   });
 
+  it('标记时间是本机本地时刻（带时区偏移，随机器时区自适应），不是 UTC', async () => {
+    const dir = tmpDir('stamp');
+    configureBackendLogs({ mode: 'run', keepDays: 0, maxBytes: 0 }, dir);
+    const sink = backendLogStream(dir, 'qwen');
+    sink.startRun();
+    await write(sink, '输出\n'); // 等 stream 打开并把 startRun 的标记行落盘
+
+    const m = /run started (\S+) ====/.exec(read(dir, 'qwen.log'));
+    expect(m).not.toBeNull();
+    // now 按本地时区解析为挂钟 10:00 → 标记必须显示本地挂钟 10:00 与本机偏移，而非 UTC 换算后的时刻
+    expect(m![1]).toMatch(/^\d{4}-\d{2}-\d{2}T10:00:00\.000[+-]\d{2}:\d{2}$/);
+    expect(Date.parse(m![1]!)).toBe(now.getTime());
+  });
+
   it('keep_days：清理超期的日期文件，当天文件不动', () => {
     const dir = tmpDir('keep');
     writeFileSync(path.join(dir, 'qwen-2026-10-14.log'), 'x'); // 1 天前

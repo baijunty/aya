@@ -92,6 +92,13 @@ export const backendSchema = z
       .url()
       .refine((v) => /^https?:\/\//.test(v), { message: 'proxy must be an http(s) URL' })
       .optional(),
+    /** 端点 → 上游挂载路径（绝对路径，按上游服务根解析），如 { tts: "/v1/audio/speech" } */
+    endpoint_paths: z
+      .record(
+        z.string().min(1),
+        z.string().regex(/^\//, { message: 'endpoint_paths values must be absolute paths like /tts' }),
+      )
+      .optional(),
     required_memory: z.object({ mem_mb: z.number().int().positive() }).optional(),
     priority: z.number().int().optional().transform((v) => v ?? 0),
     evictable: boolDefault(true),
@@ -133,6 +140,8 @@ export const modelSchema = z.object({
   context_length: z.number().int().positive().optional(),
   max_tokens: z.number().int().positive().optional(),
   enabled: boolDefault(true),
+  /** 该 kind 的缺省模型（不带 model 的端点如 /tts 靠它路由）；同 kind 多个 → 配置报错 */
+  default: boolDefault(false),
 });
 
 export const resourcesSchema = z.object({
@@ -153,10 +162,13 @@ export const resourcesSchema = z.object({
 
 export const serverSchema = z.object({
   listen: z.string().default('127.0.0.1:8000'),
-  api_keys: z.array(z.string()).default([]),
+  // 数据面凭据：管 /v1/*（模型调用）。空数组 = 不配 Key，/v1 直接放行（本地默认）。
+  // 空串 Key 会让 Key 校验「开着但没人能用」，所以直接不允许配出来。
+  api_keys: z.array(z.string().min(1)).default([]),
   static_ui: boolDefault(true),
-  // 看板登录（可选）：配置后前端需用户名密码登录（会话 Cookie）；
-  // 与 api_keys 并存时，/v1 与 /api/v1 接受「Bearer API Key 或有效登录会话」任一。
+  // 管理面凭据：管 /api/v1/*（前端看板登录，会话 Cookie）。配了之后看板必须登录，
+  // 且 Bearer Key 不再能进管理面——两套凭据各管一面、互不替代。
+  // 未配 ui_auth 时管理面退回 API Key；两者都没配才完全放开（本地默认）。
   ui_auth: z
     .object({
       username: z.string().min(1),
@@ -227,6 +239,20 @@ export const appConfigSchema = z
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: `duplicate backend name "${b.name}"` });
       }
       names.add(b.name);
+    }
+    // 每个 kind 最多一个 default：不带 model 的端点（llama.cpp 的 /tts）靠它定位，多义不如报错
+    const defaultByKind = new Map<string, string>();
+    for (const m of cfg.models) {
+      if (!m.default) continue;
+      const prev = defaultByKind.get(m.kind);
+      if (prev) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom, path: ['models', m.name, 'default'],
+          message: `kind "${m.kind}" already has default model "${prev}"`,
+        });
+      } else {
+        defaultByKind.set(m.kind, m.name);
+      }
     }
     const modelNames = new Set<string>();
     for (const m of cfg.models) {

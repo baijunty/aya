@@ -62,6 +62,12 @@ export interface BackendConfig {
    * （undici ProxyAgent；https 上游走 CONNECT 隧道）。缺省直连。
    */
   proxy?: string;
+  /**
+   * 端点 → 上游挂载路径（绝对路径，按上游**服务根**解析，不带 base_url 里的路径前缀）。
+   * 上游方言不同，同一个能力挂的位置也不同：llama.cpp 的 TTS 在服务根 `/tts`
+   * （tts 端点缺省即此），只有 OpenAI 形态的引擎写 `tts: /v1/audio/speech`。
+   */
+  endpoint_paths?: Record<string, string>;
   required_memory?: { mem_mb: number };
   /** 驱逐优先级，越大越不易被驱逐（默认 0） */
   priority: number;
@@ -79,6 +85,11 @@ export interface ModelConfig {
   context_length?: number;
   max_tokens?: number;
   enabled: boolean;
+  /**
+   * 该 kind 的缺省模型：llama.cpp 的 `POST /tts` 这类「请求体里没有 model」的端点靠它路由
+   * （上游只挂一个模型，网关得自己决定给谁）。同一 kind 只允许一个，配置校验把关。
+   */
+  default?: boolean;
 }
 
 export interface ResourcesConfig {

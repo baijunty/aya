@@ -53,6 +53,17 @@ export class ModelRouter {
     return b;
   }
 
+  /**
+   * 该 kind 的缺省模型（模型上标了 `default: true`）；没有则 undefined。
+   * 供「请求体不带 model」的端点定位目标（llama.cpp 的 POST /tts 只挂一个模型，没有 model 字段）。
+   */
+  defaultModelForKind(kind: ModelKind): ModelConfig | undefined {
+    for (const m of this.byName.values()) {
+      if (m.kind === kind && m.default && m.enabled) return m;
+    }
+    return undefined;
+  }
+
   /** model 名 + 端点类型 → 路由（含 kind 校验） */
   route(modelName: string, endpoint: string): ResolvedRoute {
     const model = this.resolveModel(modelName);

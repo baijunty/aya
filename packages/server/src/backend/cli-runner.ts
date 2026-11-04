@@ -27,6 +27,9 @@ export interface CliRunOptions {
   inputText?: string;
   /** tts：音色样本路径，注入 {speaker_file}（未提供时连同其前面的 flag 一并剔除） */
   speakerFile?: string;
+  /** tts：请求里上传的参考音色字节（llama.cpp 的 speaker_ref / speaker_ref_b64），
+   *  落盘成 speaker<ext> 供 {speaker_file} 用；speakerFile 存在时以它为准 */
+  speakerBytes?: { ext: string; data: Buffer };
   /** image 编辑：参考图字节（runCli 落盘到临时目录 ref_NNN.<ext>；{ref_image} 展开为每个一张，含其前面的 flag） */
   refImages?: { ext: string; data: Buffer }[];
   /** 通用变量占位符：{prompt} {width} {height} {seed} {batch_count} 等 */
@@ -41,7 +44,8 @@ export interface CliRunOptions {
  *   {input_file}     请求文本落盘路径（tts）
  *   {output_file}    单产出路径（命令只生成一个文件）
  *   {output_pattern} 多产出模板（命令按 %d 序号生成多个文件，如 sd-cli -o）
- *   {speaker_file}   音色样本（未提供 voice 时连同前面的 flag 参数一并剔除）
+ *   {speaker_file}   参考音色：voice 命中的音色库文件，或请求上传的 speaker_ref/speaker_ref_b64；
+ *                    两者都没有时连同前面的 flag 参数一并剔除
  *   {ref_image}      图片编辑参考图（可多张：为每张复制其前面的 flag，如 -r a.png -r b.png；无参考图时连同 flag 剔除）
  *   {prompt}/{width}/{height}/{seed}/{batch_count}/...  由 opts.vars 注入
  *   其余 {xxx}       走 BackendConfig 字段插值（同 process 型）
@@ -59,6 +63,12 @@ export async function runCli(
   const started = Date.now();
   try {
     if (opts.inputText !== undefined) writeFileSync(inputPath, opts.inputText, 'utf8');
+    // 请求内上传的参考音色落盘（自定义音色库里的 speakerFile 优先）
+    let uploadedSpeaker: string | undefined;
+    if (opts.speakerBytes) {
+      uploadedSpeaker = path.join(dir, `speaker${opts.speakerBytes.ext || '.wav'}`);
+      writeFileSync(uploadedSpeaker, opts.speakerBytes.data);
+    }
     // 参考图落盘（图片编辑）：ref_001.<ext> 起，按请求顺序
     const refFiles: string[] = [];
     (opts.refImages ?? []).forEach((r, i) => {
@@ -81,8 +91,9 @@ export async function runCli(
     const args: string[] = [];
     for (let i = 0; i < raw.length; i++) {
       if (raw[i] === '{speaker_file}') {
-        if (opts.speakerFile) {
-          args.push(opts.speakerFile);
+        const spk = opts.speakerFile ?? uploadedSpeaker;
+        if (spk) {
+          args.push(spk);
         } else {
           args.pop(); // 剔除前面的 flag（如 --tts-speaker-file）
         }

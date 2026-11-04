@@ -24,8 +24,12 @@ export class AyaError extends Error {
 }
 
 export const AyaErrors = {
-  missingModel: () =>
-    new AyaError(400, 'invalid_request_error', 'missing_model', 'missing "model" in request', 'model'),
+  missingModel: (detail?: string) =>
+    new AyaError(400, 'invalid_request_error', 'missing_model', detail ?? 'missing "model" in request', 'model'),
+  missingInput: (endpoint: string) =>
+    new AyaError(
+      400, 'invalid_request_error', 'missing_input',
+      `missing "input" text for ${endpoint} (JSON field "input" or query ?input=)`, 'input'),
   invalidRequest: (msg: string, param?: string) =>
     new AyaError(400, 'invalid_request_error', 'invalid_request', msg, param),
   endpointKindMismatch: (endpoint: string, model: string, kind: string) =>
@@ -36,8 +40,17 @@ export const AyaErrors = {
     new AyaError(401, 'authentication_error', 'invalid_api_key', 'invalid or missing API key'),
   invalidCredentials: () =>
     new AyaError(401, 'authentication_error', 'invalid_credentials', 'invalid username or password'),
-  sessionExpired: () =>
-    new AyaError(401, 'authentication_error', 'session_expired', 'login session missing or expired'),
+  /**
+   * 管理面缺/过期会话。`viaApiKey=true` 表示调用方拿 Bearer Key 来撞管理接口：
+   * 两套凭据各管一面，Key 不算登录，这里把它说明白，省得对方以为 Key 权限不够。
+   */
+  sessionExpired: (viaApiKey = false) =>
+    new AyaError(
+      401, 'authentication_error', 'session_expired',
+      viaApiKey
+        ? 'login session missing or expired (API keys authenticate /v1 only; /api/v1 needs the dashboard login cookie)'
+        : 'login session missing or expired',
+    ),
   modelNotFound: (name: string) =>
     new AyaError(404, 'invalid_request_error', 'model_not_found', `model "${name}" not found`, 'model'),
   backendNotFound: (name: string) =>

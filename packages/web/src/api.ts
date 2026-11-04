@@ -204,13 +204,14 @@ export const api = {
   startBackend: (name: string) => post<Record<string, unknown>>(`/api/v1/backends/${name}/start`),
   stopBackend: (name: string) => post<Record<string, unknown>>(`/api/v1/backends/${name}/stop`),
   restartBackend: (name: string) => post<Record<string, unknown>>(`/api/v1/backends/${name}/restart`),
-  voices: () => get<{ object: string; data: Voice[] }>('/v1/audio/voices'),
+  // 音色增删改属管理动作，走管理面（登录会话）；数据面 /v1/audio/voices 只认 API Key，同一套 handler 双挂载
+  voices: () => get<{ object: string; data: Voice[] }>('/api/v1/voices'),
   uploadVoice: (name: string, file: File, consent?: string) => {
     const fd = new FormData();
     fd.append('name', name);
     if (consent) fd.append('consent', consent);
     fd.append('audio_sample', file, file.name);
-    return fetch(BASE + '/v1/audio/voices', { method: 'POST', body: fd }).then(async (res) => {
+    return fetch(BASE + '/api/v1/voices', { method: 'POST', body: fd }).then(async (res) => {
       const text = await res.text();
       const json = text ? JSON.parse(text) : {};
       if (!res.ok) {
@@ -220,9 +221,9 @@ export const api = {
       return json as Voice;
     });
   },
-  renameVoice: (id: string, name: string) => postJson<Voice>(`/v1/audio/voices/${id}`, { name }),
-  deleteVoice: (id: string) => del<{ id: string; deleted: boolean }>(`/v1/audio/voices/${id}`),
-  voiceSampleUrl: (id: string) => `${BASE}/v1/audio/voices/${id}?sample=1`,
+  renameVoice: (id: string, name: string) => postJson<Voice>(`/api/v1/voices/${id}`, { name }),
+  deleteVoice: (id: string) => del<{ id: string; deleted: boolean }>(`/api/v1/voices/${id}`),
+  voiceSampleUrl: (id: string) => `${BASE}/api/v1/voices/${id}?sample=1`,
   authMe: () => get<{ ui_auth: boolean; user: string | null; via: string }>('/api/v1/auth/me'),
   login: (username: string, password: string) =>
     postJson<{ status: string; user: string; expires_at: number }>('/api/v1/auth/login', { username, password }),

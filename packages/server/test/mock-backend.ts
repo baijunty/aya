@@ -9,6 +9,8 @@ import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib';
  * - /v1/embeddings
  * - /v1/audio/transcriptions（multipart）
  * - /v1/audio/speech（二进制流）
+ * - /tts（llama.cpp 原生 TTS，挂在服务根）：只认非空 input，回显上游真正看到的东西
+ *   （方法 / 路径 / query / Content-Type / Content-Length / 请求体原文），供网关整形断言
  * - model=mock-enc-{gzip,br,zstd}：压缩响应（远端 API 按 accept-encoding 回包的形态）；
  *   mock-encfail-gzip：压缩的 429 错误体；mock-nousage：流式末尾不带 usage
  * - /health
@@ -258,6 +260,23 @@ export async function startMockBackend(): Promise<MockBackend> {
             res.end();
           }
         }, 5);
+        return;
+      }
+      if (url.pathname === '/tts') {
+        // llama.cpp 语义：input 必须是非空字符串（multipart 只看有没有正文，不解析分节）
+        const isMultipart = String(req.headers['content-type'] ?? '').startsWith('multipart/');
+        const text = typeof json.input === 'string' ? json.input : '';
+        if (!isMultipart && !text.trim()) {
+          res.writeHead(400, { 'content-type': 'application/json' }).end(
+            JSON.stringify({ error: { code: 400, message: '"input" must be a non-empty string', type: 'invalid_request_error' } }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'audio/wav' });
+        res.end(
+          `TTS:${isMultipart ? 'multipart' : text}|m=${req.method}|p=${url.pathname}|q=${url.search}` +
+            `|ct=${req.headers['content-type'] ?? '-'}|cl=${req.headers['content-length'] ?? '-'}|b=${body.toString('utf8')}`,
+        );
         return;
       }
       if (url.pathname === '/v1/images/generations') {

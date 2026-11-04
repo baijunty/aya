@@ -149,14 +149,16 @@ models:
     const cookie = cookieOf(ok);
     expect(cookie).toMatch(/^aya_session=[0-9a-f]{64}$/);
 
-    // Cookie 放行管理 API 与 /v1
+    // Cookie 放行管理 API；数据面 /v1 只认 Key，会话进不去
     const me = await fetch(`${base2}/api/v1/auth/me`, { headers: { cookie } });
     expect(me.status).toBe(200);
     const meJ = await me.json();
     expect(meJ.user).toBe('admin');
     expect(meJ.via).toBe('session');
     expect((await fetch(`${base2}/api/v1/backends`, { headers: { cookie } })).status).toBe(200);
-    expect((await fetch(`${base2}/v1/models`, { headers: { cookie } })).status).toBe(200);
+    const v1ViaCookie = await fetch(`${base2}/v1/models`, { headers: { cookie } });
+    expect(v1ViaCookie.status).toBe(401);
+    expect((await v1ViaCookie.json()).error.code).toBe('invalid_api_key');
 
     // 登出 → Cookie 失效
     const out = await fetch(`${base2}/api/v1/auth/logout`, { method: 'POST', headers: { cookie } });
@@ -164,10 +166,132 @@ models:
     expect((await fetch(`${base2}/api/v1/backends`, { headers: { cookie } })).status).toBe(401);
   });
 
-  it('Bearer API Key 与登录会话并存：Key 无需 Cookie 即放行', async () => {
-    const r = await fetch(`${base2}/api/v1/backends`, { headers: { authorization: 'Bearer sk-test-111' } });
-    expect(r.status).toBe(200);
+  it('凭据不互用：配了 ui_auth 后 Key 进不了管理面', async () => {
+    const byKey = await fetch(`${base2}/api/v1/backends`, { headers: { authorization: 'Bearer sk-test-111' } });
+    expect(byKey.status).toBe(401);
+    const j = await byKey.json();
+    expect(j.error.code).toBe('session_expired');
+    // 明说是「不对面」而不是让人以为 Key 失效了
+    expect(j.error.message).toMatch(/API keys authenticate \/v1 only/);
+
     const me = await fetch(`${base2}/api/v1/auth/me`, { headers: { authorization: 'Bearer sk-test-111' } });
-    expect((await me.json()).via).toBe('api_key');
+    expect(me.status).toBe(401);
+  });
+
+  it('未配 ui_auth 时管理面退回 API Key', async () => {
+    // 第一套 describe 的 aya（配了 api_keys、没配 ui_auth）就是这种形态
+    expect((await fetch(`${base}/api/v1/backends`, { headers: { authorization: 'Bearer sk-test-111' } })).status).toBe(200);
+  });
+
+  it('配置热加载（凭据未变）不踢已登录会话', async () => {
+    const login = await fetch(`${base2}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'change-me' }),
+    });
+    const cookie = cookieOf(login);
+    expect((await fetch(`${base2}/api/v1/backends`, { headers: { cookie } })).status).toBe(200);
+
+    const reload = await fetch(`${base2}/api/v1/config/reload`, { method: 'POST', headers: { cookie } });
+    expect(reload.status).toBe(200);
+    // 同一份配置 reload：用户名/密码没动 → 会话仍有效
+    expect((await fetch(`${base2}/api/v1/backends`, { headers: { cookie } })).status).toBe(200);
+  });
+});
+
+describe('未配 api_keys：数据面放开，管理面仍归登录会话', () => {
+  let aya3: AyaApp;
+  let base3: string;
+  let mock3: MockBackend;
+
+  beforeAll(async () => {
+    mock3 = await startMockBackend();
+    const tmp = mkdtempSync(path.join(tmpdir(), 'aya-nokeys-'));
+    const cfgPath = path.join(tmp, 'config.yaml');
+    writeFileSync(
+      cfgPath,
+      `
+server:
+  listen: "127.0.0.1:0"
+  static_ui: false
+  ui_auth: { username: admin, password: "change-me", session_ttl: 1h }
+storage: { path: "${path.join(tmp, 'a.db')}" }
+backends:
+  - { name: mock, type: remote, base_url: "${mock3.url}", health_check: { path: /health } }
+models:
+  - { name: m1, backend: mock, kind: chat }
+`,
+    );
+    aya3 = createApp(cfgPath);
+    await aya3.listen();
+    const addr = aya3.app.server.address();
+    base3 = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  }, 30000);
+
+  afterAll(async () => {
+    await aya3?.shutdown();
+    await mock3?.close();
+  });
+
+  it('/v1 不带任何凭据 → 放行（Key 未配置即不校验）', async () => {
+    expect((await fetch(`${base3}/v1/models`)).status).toBe(200);
+  });
+
+  it('/v1 带任意 Bearer → 放行，且不被要求登录会话', async () => {
+    const r = await fetch(`${base3}/v1/models`, { headers: { authorization: 'Bearer sk-whatever' } });
+    expect(r.status).toBe(200);
+    const chat = await fetch(`${base3}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sk-whatever' },
+      body: JSON.stringify({ model: 'm1', messages: [] }),
+    });
+    expect(chat.status).toBe(200);
+  });
+
+  it('/api/v1 无会话 → 401 session_expired（看板面归 ui_auth 管）', async () => {
+    const r = await fetch(`${base3}/api/v1/backends`);
+    expect(r.status).toBe(401);
+    expect((await r.json()).error.code).toBe('session_expired');
+  });
+
+  it('登录后会话放行管理面与 /api/v1/voices（音色管理走管理面）', async () => {
+    const login = await fetch(`${base3}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'change-me' }),
+    });
+    const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    expect((await fetch(`${base3}/api/v1/voices`, { headers: { cookie } })).status).toBe(200);
+    // 本例未配 Key，数据面本来就放开，带不带会话都是 200；
+    // 会话本身进不了数据面见上一套（配了 Key 时 cookie → 401 invalid_api_key）。
+    expect((await fetch(`${base3}/v1/models`, { headers: { cookie } })).status).toBe(200);
+  });
+
+  it('两面全放开时 /api/v1 也放行（本地默认）', async () => {
+    const mock4 = await startMockBackend();
+    const tmp = mkdtempSync(path.join(tmpdir(), 'aya-open-'));
+    const cfgPath = path.join(tmp, 'config.yaml');
+    writeFileSync(
+      cfgPath,
+      `
+server: { listen: "127.0.0.1:0", static_ui: false }
+storage: { path: "${path.join(tmp, 'a.db')}" }
+backends:
+  - { name: mock, type: remote, base_url: "${mock4.url}", health_check: { path: /health } }
+models:
+  - { name: m1, backend: mock, kind: chat }
+`,
+    );
+    const aya4 = createApp(cfgPath);
+    await aya4.listen();
+    const addr = aya4.app.server.address();
+    const base4 = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+    try {
+      expect((await fetch(`${base4}/v1/models`)).status).toBe(200);
+      expect((await fetch(`${base4}/api/v1/backends`)).status).toBe(200);
+    } finally {
+      await aya4.shutdown();
+      await mock4.close();
+    }
   });
 });

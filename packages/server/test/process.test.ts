@@ -7,6 +7,7 @@ import { createApp, type AyaApp } from '../src/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockScript = path.join(__dirname, 'mock-process-backend.mjs');
+const cliScript = path.join(__dirname, 'mock-cli-backend.cjs');
 const apps: AyaApp[] = [];
 
 afterAll(async () => {
@@ -16,7 +17,10 @@ afterAll(async () => {
 async function boot(configYaml: string): Promise<{ aya: AyaApp; base: string; tmp: string }> {
   const tmp = mkdtempSync(path.join(tmpdir(), 'aya-proc-'));
   const cfgPath = path.join(tmp, 'config.yaml');
-  writeFileSync(cfgPath, configYaml.replace(/\{tmp\}/g, tmp).replaceAll('{mockScript}', mockScript));
+  writeFileSync(
+    cfgPath,
+    configYaml.replace(/\{tmp\}/g, tmp).replaceAll('{mockScript}', mockScript).replaceAll('{cliScript}', cliScript),
+  );
   const aya = createApp(cfgPath);
   await aya.listen();
   apps.push(aya);
@@ -484,6 +488,61 @@ models:
     const st = await (await fetch(`${base}/api/v1/backends`)).json();
     const byName = Object.fromEntries(st.backends.map((b: { name: string }) => [b.name, b]));
     expect(byName.va.state).toBe('stopped'); // 闲置后被驱逐
+    expect(byName.vb.state).toBe('ready');
+    await aya.shutdown();
+  }, 60000);
+
+  it('cli 瞬态占用：内存被运行中的一次性 cli 预留时，等待其结束再加载，不立刻 503', async () => {
+    // vc 是 cli 后端，其 permit 覆盖整个运行期（一次性进程跑 2.5s）；vb 是 process 后端。
+    // vc 运行期间 vb load：vb 声明值 + vc 预留 > 余量 → 不 fit，且 cli 不是驱逐候选。
+    // 旧行为：candidates 为空 → 毫秒级 503 resource_unavailable（线上实测 13ms）
+    // 新行为：识别 vc 为瞬态占用，静默等其跑完 release 预留 → vb ready
+    const avail = memAvailableMb();
+    const vcNeed = Math.floor(avail * 0.6); // 运行期预留 60%，把 vb 挤出去
+    const vbNeed = Math.floor(avail * 0.5); // vc 释放后即可容纳
+    const { aya, base } = await boot(
+      head(18725) +
+        `
+backends:
+  - name: vc
+    type: cli
+    command: node
+    args: ["{cliScript}", "-f", "{input_file}", "-o", "{output_file}", "--sleep-ms", "2500"]
+    output_content_type: audio/wav
+    cli_timeout: 15s
+    required_memory: { mem_mb: ${vcNeed} }
+  - name: vb
+    type: process
+    command: node
+    args: ["{mockScript}", "--port", "18726"]
+    base_url: "http://127.0.0.1:18726/v1"
+    health_check: { path: /health, interval: 300ms }
+    start_timeout: 15s
+    idle_timeout: 0
+    priority: 5
+    required_memory: { mem_mb: ${vbNeed} }
+models:
+  - { name: ctts, backend: vc, kind: tts }
+  - { name: bchat, backend: vb, kind: chat }
+`,
+    );
+    // 先让 cli 占住预留（sleep 2.5s 的一次性进程）
+    const speechReq = fetch(`${base}/v1/audio/speech`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ctts', input: 'cli 占用测试' }),
+    }).then((r) => r.status);
+    await sleep(300); // cli 进程已 spawn，预留已生效
+
+    const t0 = Date.now();
+    const rB = await fetch(`${base}/api/v1/models/bchat/load?wait=true&timeout_ms=25000`, { method: 'POST' });
+    const waited = Date.now() - t0;
+    expect(rB.status).toBe(200); // 不是 503
+    expect(waited).toBeGreaterThanOrEqual(1000); // 确实等待了 cli 运行期
+    expect(await speechReq).toBe(200); // cli 请求本身正常完成
+
+    const st = await (await fetch(`${base}/api/v1/backends`)).json();
+    const byName = Object.fromEntries(st.backends.map((b: { name: string }) => [b.name, b]));
     expect(byName.vb.state).toBe('ready');
     await aya.shutdown();
   }, 60000);

@@ -164,9 +164,29 @@ export function createApp(configPath: string): AyaApp {
     purgeRetention(store, cfg.storage.retention_days);
 
     const [host, portStr] = cfg.server.listen.split(':');
+    const listenHost = host ?? '127.0.0.1';
     const port = Number(portStr ?? 8000);
-    await app.listen({ host: host ?? '127.0.0.1', port });
+    await app.listen({ host: listenHost, port });
+    warnIfExposed(listenHost, port);
     return `http://${host}:${port}`;
+  }
+
+  /**
+   * 鉴权口径：Key 管数据面 /v1（未配即放开），ui_auth 管管理面 /api/v1（未配且也没 Key 时放开）。
+   * 非环回监听 + 某一面完全无凭据 = 模型代理 / 运维台暴露到网络，值得吼一声。
+   */
+  function warnIfExposed(host: string, port: number): void {
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return;
+    const apiOpen = !auth.enabled;
+    const uiOpen = !sessions.enabled && !auth.enabled;
+    if (!apiOpen && !uiOpen) return;
+    const parts: string[] = [];
+    if (apiOpen) parts.push('/v1 数据面未配 server.api_keys，任何客户端可直接调用模型');
+    if (uiOpen) parts.push('/api/v1 管理面未配 ui_auth（也无 api_keys），看板与运维接口对所有人开放');
+    logger.warn(
+      { listen: `${host}:${port}`, api_keys: cfg.server.api_keys.length, ui_auth: !!cfg.server.ui_auth },
+      `鉴权未覆盖非环回监听 ${host}:${port}：${parts.join('；')}。需要对外请配 server.api_keys / ui_auth，只在本机用请把 listen 改回 127.0.0.1`,
+    );
   }
 
   async function shutdown(): Promise<void> {

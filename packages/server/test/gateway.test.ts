@@ -28,6 +28,13 @@ backends:
     type: remote
     base_url: "${mock.url}"
     health_check: { path: /health }
+  # 上游只有 OpenAI 形态的 speech（没有 llama.cpp 的服务根 /tts）：
+  # endpoint_paths 把网关 /tts 改写到 /v1/audio/speech
+  - name: mock-speech-only
+    type: remote
+    base_url: "${mock.url}"
+    endpoint_paths: { tts: "/v1/audio/speech" }
+    health_check: { path: /health }
 models:
   - name: mock-chat
     aliases: ["gpt-4o-mini"]
@@ -48,6 +55,10 @@ models:
     kind: asr
   - name: mock-tts
     backend: mock
+    kind: tts
+    default: true          # /tts 这类不带 model 的端点用它兜底
+  - name: mock-tts-openai
+    backend: mock-speech-only
     kind: tts
   - name: mock-image
     backend: mock
@@ -236,6 +247,87 @@ describe('Aya gateway (remote mock backend)', () => {
     expect(res.headers.get('content-type')).toContain('audio/mpeg');
     const buf = Buffer.from(await res.arrayBuffer());
     expect(buf.length).toBe(900);
+  });
+
+  describe('llama.cpp native /tts', () => {
+    const nap = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    it('POST /tts 不带 model：default 模型兜底，上游收到服务根 /tts', async () => {
+      const res = await post('/tts', { input: '你好世界', voice: 'serena' });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('audio/wav');
+      const text = await res.text();
+      expect(text.startsWith('TTS:你好世界|')).toBe(true);
+      expect(text).toContain('m=POST');
+      expect(text).toContain('p=/tts'); // 不是 /v1/tts：llama.cpp 把它挂在服务根
+      expect(text).toContain('"model":"mock-tts"');
+      expect(text).toContain('"voice":"serena"');
+    });
+
+    it('POST /tts 的 prompt 别名归一为 input', async () => {
+      const res = await post('/tts', { model: 'mock-tts', prompt: '别名走 prompt' });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text.startsWith('TTS:别名走 prompt|')).toBe(true);
+      expect(text).toContain('"input":"别名走 prompt"');
+    });
+
+    it('GET /tts?input=：查询串拼成请求体，回音带落盘文件名', async () => {
+      const q = new URLSearchParams({
+        input: '查询串进 body', model: 'mock-tts', voice: 'serena', lang: 'zh', n_predict: '200',
+      });
+      const res = await fetch(`${base}/tts?${q}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('audio/wav');
+      expect(res.headers.get('content-disposition') ?? '').toMatch(/attachment; filename="tts-req_\w+\.wav"/);
+      expect(res.headers.get('x-aya-model')).toBe('mock-tts');
+      expect(res.headers.get('x-aya-backend')).toBe('mock');
+      const text = await res.text();
+      expect(text.startsWith('TTS:查询串进 body|')).toBe(true);
+      expect(text).toContain('m=POST'); // 下发时方法转 POST（llama.cpp 只注册了 post("/tts")）
+      expect(text).toContain('q=|'); // 客户端 query 不再重复带给上游
+      expect(text).toContain('"voice":"serena"'); // ?voice= 同样进请求体
+      expect(text).toContain('"lang":"zh"');
+      expect(text).toContain('"n_predict":200'); // 数字不会被下发成字符串
+      expect(text).toMatch(/cl=\d+/); // 合成 body 有明确 Content-Length
+    });
+
+    it('backend.endpoint_paths：上游只有 OpenAI 形态时 /tts 转 /v1/audio/speech', async () => {
+      const res = await fetch(`${base}/tts?input=${encodeURIComponent('转成 speech')}&model=mock-tts-openai`);
+      expect(res.status).toBe(200);
+      // 上游 speech 的产物（audio/mpeg 900B），而不是服务根 /tts 的回音
+      expect(res.headers.get('content-type')).toContain('audio/mpeg');
+      expect(Buffer.from(await res.arrayBuffer()).length).toBe(900);
+    });
+
+    it('multipart /tts 原样透传（speaker_ref 文件）', async () => {
+      const fd = new FormData();
+      fd.append('model', 'mock-tts');
+      fd.append('input', 'multipart 语音');
+      fd.append('speaker_ref', new Blob([Buffer.from('spk')], { type: 'audio/wav' }), 'spk.wav');
+      const res = await fetch(`${base}/tts`, { method: 'POST', body: fd });
+      expect(res.status).toBe(200);
+      expect((await res.text()).startsWith('TTS:multipart|')).toBe(true);
+    });
+
+    it('/v1/tts 等价入口，统计里 endpoint=tts', async () => {
+      const res = await post('/v1/tts', { model: 'mock-tts', input: '走 /v1/tts' });
+      expect(res.status).toBe(200);
+      expect((await res.text())).toContain('p=/tts');
+      await nap(400);
+      const list = await (await fetch(`${base}/api/v1/stats/requests?endpoint=tts&model=mock-tts`)).json();
+      expect(list.total).toBeGreaterThanOrEqual(1);
+      expect(list.items[0].endpoint).toBe('tts');
+    });
+
+    it('kind 不符 → 400 endpoint_kind_mismatch；缺文本 → 400 missing_input', async () => {
+      const bad = await post('/tts', { model: 'mock-chat', input: 'x' });
+      expect(bad.status).toBe(400);
+      expect((await bad.json()).error.code).toBe('endpoint_kind_mismatch');
+      const empty = await fetch(`${base}/tts?model=mock-tts`);
+      expect(empty.status).toBe(400);
+      expect((await empty.json()).error.code).toBe('missing_input');
+    });
   });
 
   it('ASR multipart 透传', async () => {

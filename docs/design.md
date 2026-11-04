@@ -295,7 +295,7 @@ lease.release(): inflight--; lastActivityAt = now; 唤醒队首
 required  = backend.required_memory.mem_mb + safety_margin_mb
 reserved_effective = Σ ( running 后端 : 实测文件页驻留
                        | reserved/starting 后端 : 声明 required )   # 及时口径
-available = snapshot.mem_free_mb − reserved_effective
+available = 即时读数.mem_free_mb − reserved_effective     # 现读 /proc，不用周期缓存快照
 fit       = available ≥ required
 
 fit → 发放 permit，required 计入 reserved（并发 load 不会双双通过检查后合计 OOM）
@@ -305,6 +305,7 @@ fit → 发放 permit，required 计入 reserved（并发 load 不会双双通�
 ```
 
 - **串行加载**：全局加载锁 FIFO 排队，持锁范围 = permit 获取 → `markRunning`（ready）或 `release`（失败/停止）；等锁期间 LoadOp 保持 `admitting`，超过 `evict_wait_timeout` 返回 503 并注明当前加载中的后端。拿到锁后每轮都用最新快照 + 实测驻留重新判定，绝不按到达时的旧余量放行。
+- **准入读数即时（`probe.refresh()`）**：判定用现读的 `MemAvailable`，不用周期缓存快照——缓存（`probe_interval`，默认 5s）恰好在「刚卸载一个 victim」这个最要紧的时刻过期：旧余量仍在，而候选已被自己清空，于是判死局直接 503（线上实测：为 strata 卸载 gufo 后 2.19s / 7ms / 7ms 三连 503，4s 后同一判定即通过）。`snapshot()` 的缓存语义只留给状态面板等展示口径。
 - **及时内存语义**：模型加载完毕后，其占用以实测驻留为准参与准入；声明值只在「尚未变成真实占用」的 reserved/starting 窗口内起预留作用。大模型半载时小后端可直接共存，满载驻留涨上来后准入自然收紧。
 - **预留记账**是并发安全的关键：两个模型同时 load，各自检查时都「刚好够」，合计必 OOM；permit 未释放前第二个检查会看到 `reserved` 扣减。
 - 崩溃重启同样过准入；拿不到 permit 则**保持 stopped** 并记事件 `restart_deferred_resource`，等下次请求或 load 再试——避免崩溃循环撞 OOM。
@@ -318,17 +319,23 @@ candidates = { rt | rt.state==ready && cfg.evictable && rt.name != target }
              # allow_evict_busy=false（默认）时再要求 inflight==0 && queued==0
 排序：priority 升序 → lastActivityAt 升序（低优先级、闲置最久者先牺牲）
 
-loop（每 probe_interval 重查快照）:
+loop（每轮即时读数 + 实测驻留重算；等待型轮询 500ms）:
   依序累加候选为 victims，模拟释放其占用（实测驻留总量：匿名页归还 MemAvailable
   + 文件页扣减解除；缺省回退声明值）后重算 fit
   fit 后逐个执行：等待 victim 闲置（in-flight 自然归零，不打断）→ stop('evict') → 释放其占用
   victims 全部停止且 fit → 发放 permit → LoadOp 进入 starting
+  candidates 为空但存在**在途释放**，即：预留被运行中的 cli 持有（瞬态占用，cli 不可停、
+  不入候选，其预留随一次性进程退出必然 release）／有后端正 draining／有后端刚 release
+  （进程已退出，内核归还几十 GB 需时间，读数还没回升，只认 15s 内）
+    → 不视为死局：静默等待后重估，而非立刻 503
   now > deadline(evict_wait_timeout) → 放弃：不再新增 victims，
     LoadOp=failed，返回 503 resource_unavailable + 阻塞详情
     （哪些后端占用多少、需要多少、可用多少、为何不可驱逐）
 ```
 
 - **等待语义**：默认只等 victim 自然闲置（其新请求照常处理）；`allow_evict_busy=true` 时先对 victim `drain`（拒新请求）再等 in-flight 完成，腾挪更快但影响 victim 可用性。
+- **「刚卸载完」绝不能算死局**：为本次加载杀掉的 victim 已 `stopped`，于是候选为空；此刻它要么仍在 `draining`，要么刚 `release` 而内存还没回到 `MemAvailable`。按「无候选」直接 503，等于让用户看见「旧模型刚被卸载，新模型连吃三个 503」，只能靠客户端重试撞进下一个 probe 周期。故这类在途释放一律静默等待（有 `evict_wait_timeout` 兜底，真无解仍会失败）。
+- **cli 瞬态占用**：cli 型后端 permit 覆盖整个运行期（防并发超卖），运行中会扣减准入内存，但它没有常驻进程可停——若按「无可驱逐候选」直接失败，生图/配音进行期间所有引擎加载都会被毫秒级 503（实测 13ms 拒绝，而占用者百余秒后自然结束）。正确语义是同样在 `evict_wait_timeout` 内静默等待其跑完、预留释放后重新评估。
 - 驱逐卸载复用 §4.3 `stop(reason)` 路径，`reason='evict'`；`backend_events` 记录 `evict_stop`。
 - 等待期间 `LoadOp` 状态（`pending_resources` + victims 列表）经 `GET /api/v1/resources` 与 backends 状态可查，前端可显示「正在等待 whisper-local 闲置卸载…」。
 - 请求触发的 auto_start 走同一准入：请求在租约处等待（受 `queue_timeout` 约束），超时返回 504 `queue_timeout`（错误信息附「资源紧张，等待腾挪中」）。

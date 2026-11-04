@@ -120,3 +120,63 @@ describe('ModelRouter', () => {
     expect(names).toEqual(['qwen2.5-7b', 'whisper', 'd1-3b']);
   });
 });
+
+describe('缺省模型（不带 model 的端点，如 llama.cpp 的 /tts）', () => {
+  it('kind 内没有 default → undefined；标了 default → 命中；disabled 不算', () => {
+    const base = parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1" }
+models:
+  - { name: tts-a, backend: b, kind: tts }
+  - { name: tts-b, backend: b, kind: tts, default: true }
+`);
+    expect(new ModelRouter(base).defaultModelForKind('tts')?.name).toBe('tts-b');
+    expect(new ModelRouter(base).defaultModelForKind('chat')).toBeUndefined();
+
+    // 没标 default
+    const none = parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1" }
+models:
+  - { name: tts-a, backend: b, kind: tts }
+`);
+    expect(new ModelRouter(none).defaultModelForKind('tts')).toBeUndefined();
+
+    // 标了 default 但被禁用：不能拿一个不能服务的模型兜底
+    const off = parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1" }
+models:
+  - { name: tts-off, backend: b, kind: tts, default: true, enabled: false }
+`);
+    expect(new ModelRouter(off).defaultModelForKind('tts')).toBeUndefined();
+  });
+
+  it('同一 kind 标了两个 default（都启用）→ 配置报错', () => {
+    expect(() =>
+      parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1" }
+models:
+  - { name: tts-a, backend: b, kind: tts, default: true }
+  - { name: tts-b, backend: b, kind: tts, default: true }
+`),
+    ).toThrow(/already has default model/);
+  });
+
+  it('backend.endpoint_paths：端点 → 上游挂载路径', () => {
+    const cfg = parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1", endpoint_paths: { tts: "/v1/audio/speech" } }
+models: []
+`);
+    expect(cfg.backends[0]!.endpoint_paths).toEqual({ tts: '/v1/audio/speech' });
+    expect(() =>
+      parseConfigText(`
+backends:
+  - { name: b, type: remote, base_url: "http://127.0.0.1:9999/v1", endpoint_paths: { tts: "v1/audio/speech" } }
+models: []
+`),
+    ).toThrow(/absolute paths/);
+  });
+});

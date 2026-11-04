@@ -21,10 +21,17 @@ export class SessionStore {
   }
 
   setCreds(cfg?: ServerConfig['ui_auth']): void {
-    this.creds = cfg
+    const next = cfg
       ? { username: cfg.username, passHash: sha256(cfg.password), ttlMs: cfg.session_ttl_ms }
       : undefined;
-    this.sessions.clear();
+    // 热加载时凭据没变就别动已有会话：否则改一行无关配置（例如取消 api_keys）会把
+    // 所有已登录的看板打成 session_expired，前端莫名弹回登录页。
+    const same = !!next && !!this.creds
+      && next.username === this.creds.username
+      && next.ttlMs === this.creds.ttlMs
+      && timingSafeEqual(next.passHash, this.creds.passHash);
+    this.creds = next;
+    if (!same) this.sessions.clear();
   }
 
   get enabled(): boolean {

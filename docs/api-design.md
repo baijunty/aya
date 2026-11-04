@@ -13,8 +13,12 @@
 ## 0. 通用约定
 
 - **Base URL**：`http://<host>:<port>`（默认 `127.0.0.1:8000`）。客户端把 OpenAI SDK 的 `base_url` 指到这里即可。
-- **鉴权**：`server.api_keys` 为空且未配置 `server.ui_auth` 则全部放行。`api_keys` 非空时 `/v1/*` 与 `/api/v1/*` 需 `Authorization: Bearer <key>`；配置 `ui_auth`（看板登录）后，同一批端点接受「Bearer API Key **或** 有效登录会话 Cookie（`aya_session`，HttpOnly）」任一——程序化调用带 Key，看板走登录。`/healthz`、`/api/v1/auth/login|logout` 与静态前端资源（`/`、`/assets/*`）不鉴权。
+- **鉴权**：两套凭据各管一面，不交叉。
+  - **API Key（`server.api_keys`）→ 数据面 `/v1/*`**：非空时必须 `Authorization: Bearer <key>`，否则 401 `invalid_api_key`；**为空即不校验，`/v1/*` 直接放行**（本地默认）。登录会话不参与数据面鉴权——没配 Key 时程序化调用绝不会被要求「先登录」。
+  - **登录会话（`server.ui_auth`）→ 管理面 `/api/v1/*`**：配置后看板必须登录（`aya_session` Cookie，HttpOnly），未登录 401 `session_expired`，前端据此弹登录页。**凭据不互用**：配了 `ui_auth` 后 Bearer Key 也进不了 `/api/v1/*`（401 `session_expired`，message 里点明 Key 只用于 `/v1`）；未配 `ui_auth` 时管理面退回 `api_keys`，两者都没配才放开。
+  - `/healthz`、`/api/v1/auth/login|logout` 与静态前端资源（`/`、`/assets/*`）不鉴权。监听非环回地址而某一面完全无凭据时，启动日志打 WARN。
 - **请求 ID**：网关为每个 `/v1` 请求生成 `request_id`，响应头回 `X-Aya-Request-Id`，同时落库，供明细下钻。
+- **命中回显**：响应头另带 `X-Aya-Model`（路由到的网关模型名）与 `X-Aya-Backend`（后端名）。不带 `model` 的端点（llama.cpp 的 `POST /tts`、`GET /tts?input=`）靠 default 兜底，到底谁念的看这两个头。
 - **透传**：`/v1/*` 的请求体、应答体、状态码、关键响应头原样透传；仅注入/覆盖必要头（见各接口）。
 - **错误体**（网关自身产生）：
   ```json
@@ -27,6 +31,8 @@
 ## A. OpenAI 兼容转发接口（`/v1/*`）
 
 所有接口按请求 `model` 路由到后端；`model` 支持别名解析。请求体流式透传，响应按下表回传。
+
+> 例外：llama.cpp 原生的 `POST /tts` 挂在服务根（见 A8c），请求体里根本没有 `model`——路由与上游路径都由网关补齐。
 
 ### A1. `GET /v1/models` — 模型列表
 
@@ -52,7 +58,7 @@
 - 请求：OpenAI Chat Completions 体；从 body 提取 `model`、`stream`。
 - 非流式：透传 JSON，解析 `usage`（含 `prompt_tokens_details.cached_tokens`）落统计。
 - 流式（`stream:true`）：`Content-Type: text/event-stream` 逐块透传，**首个携带 token 的帧**记 TTFT（role-only 起始帧、`: ping` 注释心跳不算，`timeline.first_byte` 记录流打开时刻）；旁路解析末尾 usage chunk。
-- 响应头：`X-Aya-Request-Id`；流式加 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。
+- 响应头：`X-Aya-Request-Id`、`X-Aya-Model`、`X-Aya-Backend`；流式加 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。
 
 请求示例（客户端视角，与官方一致）：
 ```json
@@ -85,6 +91,12 @@
   （`--llm`）+ FLUX.2 VAE，且**必须**传官方 Qwen3.5 `tokenizer.json`（`--tokenizer`，
   其词表与 sd.cpp 内置 Qwen 词表不同）。默认 `--cfg-scale 3.0`、discrete 调度（flow shift 5）、
   20 步 euler；宽高需为 16 的倍数。仅文生图，后端 args 不配 `{ref_image}`。
+- Anima（CircleStone Labs × Comfy Org，动漫/插画向）：同为纯后端参数（sd.cpp docs/anima.md）。
+  组件为 2B Cosmos DiT + Qwen3-0.6B 文本编码器（`--llm` qwen_3_06b_base.safetensors）
+  + Qwen-Image VAE。官方三版本各注册一个 cli 后端与模型名按 `model` 路由：Base
+  （`--cfg-scale 6.0` euler 30 步）、Aesthetic（CFG 4-5，提示词勿堆 `score_*` 标签）、
+  Turbo（蒸馏版，CFG 必须 1.0、8-12 步——CFG=1 无引导通道，`negative_prompt` 不生效）。
+  仅文生图，后端 args 不配 `{ref_image}`。
 
 ### A5b. `POST /v1/images/edits` — 图片编辑
 
@@ -96,7 +108,7 @@
   `-r a.png -r b.png`，顺序保持）；请求无参考图时该 flag 连同占位符一并剔除，
   同一后端可同时服务 generations。
 - 响应与 A5 相同（`data[].b64_json`）；`req_summary` 额外记 `ref_images` 张数。
-- 后端 args 里没有 `{ref_image}` 的模型（如 MOSS-Image，sd.cpp 侧仅支持文生图）不消费参考图：
+- 后端 args 里没有 `{ref_image}` 的模型（如 MOSS-Image、Anima，sd.cpp 侧仅支持文生图）不消费参考图：
   edits 请求会按 prompt 正常出图但忽略上传的图片，选择模型时需自行区分。
 - Qwen-Image-2.1 编辑要求：文本编码器需带 vision tower（safetensors int8_convrot 自带；
   GGUF 文本编码器需配套 `--llm_vision` mmproj）。分辨率取 `size`，建议 32 的倍数。
@@ -127,9 +139,56 @@
 | POST | `/v1/audio/voices/{id}` | JSON `{name}` 改名 |
 | DELETE | `/v1/audio/voices/{id}` | 删除（连同样本文件） |
 
+同一套 handler 双挂载到管理面 `/api/v1/voices[...]`（方法、参数、响应完全一致）：音色是网关侧存的资源，增删改属管理动作，而看板只有登录会话拿不到 Key，故前端走 `/api/v1/voices` 这一份；程序化调用走 `/v1/audio/voices`（认 API Key）。
+
 样本存 `data/voices/<id>.<ext>`，元数据在 SQLite `voices` 表。`/v1/audio/speech` 的 `voice` 按 id 精确匹配，未命中再按 name（大小写不敏感）；都不存在 → 404 `voice_not_found`。
 
-### A8c. `POST /v1/systemone` — 决策模型（System One）
+### A8c. `POST /tts` / `GET /tts?input=` — llama.cpp 原生语音合成
+
+对齐 llama.cpp server 的 `POST /tts`（[tools/server/README.md](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)）；`/v1/tts` 为等价入口。响应是上游音频字节（`audio/wav` 等）原样透传，因此 `curl -o out.wav` 直接得到语音文件。
+
+与 `/v1/audio/speech` 的两点实质差别，网关各自做了适配：
+
+| | `/v1/audio/speech`（OpenAI） | `/tts`（llama.cpp） |
+|---|---|---|
+| 路由依据 | 请求体 `model` | 请求体不带 `model`（一个实例只挂一个 TTS 模型）→ 依次取 JSON/multipart 的 `model` 字段、`?model=`，都没有时用 `kind: tts` 中标了 `default: true` 的模型；仍无 → 400 `missing_model`（提示怎么写） |
+| 上游挂载路径 | `base_url` 下的 `/v1/audio/speech` | **服务根** `/tts`（llama.cpp 不在 `/v1` 下挂它）；上游只有 OpenAI 形态时用 `backend.endpoint_paths: { tts: "/v1/audio/speech" }` 改写 |
+
+请求参数（JSON；文本缺失 → 400 `missing_input`）：
+
+| 字段 | 说明 |
+|---|---|
+| `input` | 待合成文本。别名 `prompt`（llama.cpp）、`text`；网关统一归一为 `input` 下发 |
+| `model` | 可选，仅供网关路由；缺省时补上兜底选中的模型名（OpenAI 形态的上游把它当必填） |
+| `lang`、`voice` | 语种 / 音色（模型相关，如 `zh`、`serena`）。`voice` **同样可用 `?voice=` 传**：命中自定义音色库（A8b，按 id 精确、再按 name 大小写不敏感）即克隆该音色——cli 后端经 `{speaker_file}` 注入样本；命中不了按「模型自带音色名」理解并原样下发，不报 404（`/v1/audio/speech` 入口维持原有的 `voice_not_found`） |
+| `speaker_ref_b64` | base64 参考音频（音色克隆）。multipart 形态也可上传 `speaker_ref` 文件（文件优先，同 llama.cpp） |
+| `response_format` | `wav`（默认）/ `pcm` |
+| `stream` | `true`：边合成边回传（透传上游的分块字节） |
+| `top_k`、`top_p`、`repeat_penalty`、`seed`、`n_predict` | 采样与生成上限，原样下发上游 |
+
+```shell
+# 1) llama.cpp 原生形态
+curl -X POST http://127.0.0.1:8000/tts \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3-tts","input":"你好，这句由网关后面的 TTS 模型念出来。","lang":"zh"}' \
+  -o out.wav
+
+# 2) ?input= 简版：一行 curl（或浏览器）直接拿语音文件，响应带 Content-Disposition: attachment
+#    voice 可以是模型自带音色名，也可以是 POST /v1/audio/voices 上传过的音色 id / name（=克隆）
+curl -OJ "http://127.0.0.1:8000/tts?input=%E4%BD%A0%E5%A5%BD&model=qwen3-tts&voice=voice_1a2b3c4d5e6f"
+
+# 3) multipart 上传参考音色
+curl -X POST http://127.0.0.1:8000/tts \
+  -F "model=qwen3-tts" -F "input=用这个声音念一遍" \
+  -F "speaker_ref=@/path/to/reference.wav;type=audio/wav" -o out.wav
+```
+
+- `GET` 形态由网关把查询串拼成上面的 JSON 请求体：方法下发时转 `POST`（llama.cpp 只注册了 `post("/tts")`），`n_predict`/`seed`/`top_p` 等按原生类型下发，客户端的 query 不再重复带给上游。
+- 四类后端都可用：`process`/`remote`/`passthrough` 走 HTTP 转发（音频流原样透传，含 `stream=true`）；`cli` 型（一次性 `llama-tts`）按文本 spawn 生成文件回传，`speaker_ref`/`speaker_ref_b64` 落盘后经 `{speaker_file}` 注入命令。
+- 用了哪个模型：响应头 `X-Aya-Model` / `X-Aya-Backend`（`curl -i` 直接看到），事后可按 `X-Aya-Request-Id` 在 `/api/v1/stats/requests/<id>` 下钻。
+- 统计：`endpoint=tts`；`req_summary` 记 `tts_via`（`query`/`body`/`raw`）、`input_chars`、`voice`、`lang`、`response_format`、`stream`、`speaker_ref`。
+
+### A8d. `POST /v1/systemone` — 决策模型（System One）
 
 llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `state` 回答带类型的题，返回概率化决策。仅 `kind: decision` 模型可路由（其余 kind → 400 `endpoint_kind_mismatch`）。
 
@@ -192,7 +251,7 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 
 ## B. 管理 / 统计接口（`/api/v1/*`）
 
-供前端看板与运维使用；启用鉴权时需 Bearer Key 或有效登录会话。时间参数统一用**毫秒时间戳** `from`/`to`，缺省 `to=now`、`from=now-7d`。
+供前端看板与运维使用。鉴权归 `ui_auth`（登录会话）管，配了就必须登录——此时 Bearer Key 不能替代登录（数据面 `/v1/*` 反过来也只认 `api_keys`，见 §0）。时间参数统一用**毫秒时间戳** `from`/`to`，缺省 `to=now`、`from=now-7d`。
 
 ### B0. 看板登录（`ui_auth` 配置后启用）
 
@@ -200,9 +259,9 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 |---|---|---|
 | POST | `/api/v1/auth/login` | 不鉴权。JSON `{username, password}`；成功下发 `Set-Cookie: aya_session=<64hex>; HttpOnly; SameSite=Lax; Max-Age=<ttl>` 并返回 `{status,user,expires_at}`；错误 401 `invalid_credentials` |
 | POST | `/api/v1/auth/logout` | 清除会话 Cookie（幂等） |
-| GET | `/api/v1/auth/me` | 鉴权。返回 `{ui_auth, user, via}`（via=session/api_key）；未登录 401 `session_expired`，前端据此弹登录页 |
+| GET | `/api/v1/auth/me` | 鉴权。返回 `{ui_auth, user, via}`（via=session/api_key/anonymous；`api_key` 只在未配 `ui_auth` 时出现）；未登录 401 `session_expired`，前端据此弹登录页 |
 
-会话为内存态（网关重启失效），TTL 由 `server.ui_auth.session_ttl` 控制（缺省 7d）；密码仅存 SHA-256 摘要，比较用 timingSafeEqual。前端任意管理请求收到 401 即回到登录页。
+会话为内存态（网关重启失效），TTL 由 `server.ui_auth.session_ttl` 控制（缺省 7d）；密码仅存 SHA-256 摘要，比较用 timingSafeEqual。前端任意管理请求收到 401 即回到登录页。配置热加载时若用户名/密码/TTL 未变，已有会话**保留**（改一行无关配置不会把已登录的人踢下线）；改了凭据才全量失效。
 
 ### B1. 后端与模型管理
 
@@ -405,11 +464,12 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 
 | HTTP | type | code | 触发 |
 |---|---|---|---|
-| 400 | invalid_request_error | missing_model | 缺 `model` 或 JSON 非法 |
+| 400 | invalid_request_error | missing_model | 缺 `model` 或 JSON 非法（`/tts` 没给 model 且该 kind 无 `default` 模型时也是它） |
+| 400 | invalid_request_error | missing_input | 语音合成拿不到待合成文本（`input`/`prompt`/`text`/`?input=` 全缺） |
 | 400 | invalid_request_error | endpoint_kind_mismatch | 接口与模型 kind 不符 |
-| 401 | authentication_error | invalid_api_key | Bearer 缺失/错误（未启用 ui_auth 时） |
+| 401 | authentication_error | invalid_api_key | 数据面 `/v1/*`：配了 `api_keys` 但 Bearer 缺失/错误（数据面只认 Key，会话不算） |
 | 401 | authentication_error | invalid_credentials | 看板登录用户名/密码错误 |
-| 401 | authentication_error | session_expired | 启用了 ui_auth 但会话 Cookie 缺失/过期 |
+| 401 | authentication_error | session_expired | 管理面 `/api/v1/*`：配了 `ui_auth` 但会话 Cookie 缺失/过期（带 Bearer Key 也算，message 会点明 Key 只用于 `/v1`） |
 | 404 | invalid_request_error | model_not_found | 模型未配置/禁用 |
 | 404 | invalid_request_error | backend_not_found | 管理接口后端名不存在 |
 | 413 | invalid_request_error | payload_too_large | 上传超 `max_upload_bytes` |
@@ -434,4 +494,5 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 - 流式遵循 OpenAI SSE 帧格式（`data: {chunk}\n\n` … `data: [DONE]\n\n`），网关不改写帧内容。
 - `usage` 依赖上游遵循 `stream_options.include_usage`；上游不带 usage 时走本地估算（流式对累计的增量文本编码 completion tokens）并打 `tokens_estimated` 标记。
 - 上游回 `gzip/deflate/br/zstd` 压缩响应（远端 API 的常态）时，网关只为统计解一份明文，转发给客户端的字节流与 `content-encoding` 头原样保留，由客户端自行解压；`resp_bytes` 记压缩后的线上字节数。
-- 扩展字段（`context_length`、`X-Aya-Request-Id`、`/api/v1/*`）均为增量，不影响标准 OpenAI 客户端。
+- 扩展字段（`context_length`、`X-Aya-Request-Id`、`X-Aya-Model`、`X-Aya-Backend`、`/api/v1/*`）均为增量，不影响标准 OpenAI 客户端。
+- llama.cpp 原生 `POST /tts`（及 `GET /tts?input=`）与 OpenAI 的 `/v1/audio/speech` 并存：前者请求体不带 `model`，网关按「请求体字段 → `?model=` → `kind: tts` 的 `default` 模型」路由；上游路径默认取服务根 `/tts`（llama.cpp 的挂载位置），只有 OpenAI 形态的上游用 `backend.endpoint_paths` 改写到 `/v1/audio/speech`。

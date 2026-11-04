@@ -15,9 +15,27 @@ import {
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
 
+/**
+ * 本机本地时刻的 ISO 串（含时区偏移）：2026-10-28T18:52:05.178+08:00。
+ * 偏移由 Date#getTimezoneOffset 现场读取，跟随运行机器的时区自适应；
+ * 与日志按天切分的 dayKey（同为本地日界）口径一致，不再打印与本机挂钟差数小时的 UTC。
+ */
+function localStamp(d: Date): string {
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  const off = -d.getTimezoneOffset(); // 东时区为正的分钟数（Asia/Shanghai → 480）
+  const sign = off >= 0 ? '+' : '-';
+  const abs = Math.abs(off);
+  return (
+    `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}` +
+    `${sign}${p(Math.floor(abs / 60))}:${p(abs % 60)}`
+  );
+}
+
 export const logger = pino({
   level: process.env.AYA_LOG_LEVEL ?? 'info',
-  timestamp: pino.stdTimeFunctions.isoTime,
+  // 网关自身日志同样输出本机时间（带偏移，仍是可解析的 ISO-8601）
+  timestamp: () => `,"time":"${localStamp(new Date())}"`,
 });
 
 export type BackendLogMode = 'run' | 'day' | 'append';
@@ -101,7 +119,7 @@ class BackendLogSink extends Writable {
       this.ensureOpen(0);
       if (cfg.mode === 'run') this.reopen('w');
       else if (cfg.mode === 'day' && dayKey(clock()) !== this.day) this.rollDay();
-      this.mark(`run started ${clock().toISOString()}`);
+      this.mark(`run started ${localStamp(clock())}`);
     } catch (e) {
       logger.warn({ backend: this.backend }, `backend log start-run failed: ${(e as Error).message}`);
     }
@@ -125,7 +143,7 @@ class BackendLogSink extends Writable {
     }
     if (cfg.maxBytes > 0 && this.size + len > cfg.maxBytes) {
       this.reopen('w');
-      this.mark(`log truncated ${clock().toISOString()}（超过 max_bytes=${cfg.maxBytes}，旧内容丢弃）`);
+      this.mark(`log truncated ${localStamp(clock())}（超过 max_bytes=${cfg.maxBytes}，旧内容丢弃）`);
     }
   }
 
@@ -155,7 +173,7 @@ class BackendLogSink extends Writable {
     try {
       if (existsSync(dated)) {
         // 同名日期文件已存在（时钟回拨 / 手工拷贝）：并进去，既不覆盖也不丢
-        appendFileSync(dated, `\n==== merged ${clock().toISOString()} ====\n`, 'utf8');
+        appendFileSync(dated, `\n==== merged ${localStamp(clock())} ====\n`, 'utf8');
         appendFileSync(dated, readFileSync(this.file));
         writeFileSync(this.file, '');
       } else {

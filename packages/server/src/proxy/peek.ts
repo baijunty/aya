@@ -12,6 +12,14 @@ export interface PeekedRequest {
   uploadBytes?: number;
   /** 请求体头部原文（截断，供失败排障；maxRawBytes=0 时不捕获） */
   rawHead?: string;
+  /** tts：待合成文本（网关已按 input → prompt → text 归一，转发与 cli 生成共用这一份） */
+  input?: string;
+  /** tts：网关归一后的音色（body/multipart 的 voice 字段或 ?voice=，自定义音色 id 或 name） */
+  voice?: string;
+  /** tts：参考音色字节（speaker_ref_b64 / multipart speaker_ref 解出来；HTTP 上游用不着） */
+  speakerRef?: { ext: string; data: Buffer };
+  /** 网关自行合成的请求体长度：GET /tts?input= 的客户端没有 Content-Length */
+  bodyBytes?: number;
 }
 
 const PEEK_MAX = 256 * 1024;
