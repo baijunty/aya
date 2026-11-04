@@ -33,6 +33,12 @@ export interface ReservedEntry {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** 等待「在途释放 / cli 瞬态占用」落地时的轮询间隔（即时读 /proc/meminfo 很便宜，可比 probe_interval 更密） */
+const SETTLE_POLL_MS = 500;
+
+/** 「刚卸载」的有效期：进程退出后超过它仍没腾出内存，就是真没腾出来，不再当在途释放等下去 */
+const SETTLE_RELEASE_MS = 15_000;
+
 /**
  * 资源管理器：内存探测 + 加载准入 + 驱逐等待 + 预留记账（design.md §4.7）。
  * 一切进程启动入口统一经 acquireLoadPermit。
@@ -44,6 +50,8 @@ export class ResourceManager {
   /** 预留记账：backend → mem_mb（含安全余量） */
   private reserved = new Map<string, number>();
   private phases = new Map<string, ReservedEntry['phase']>();
+  /** 预留释放时刻（backend → ts）：判定「内存正在离开但读数还没体现」的在途释放 */
+  private releasedAt = new Map<string, number>();
   /** 进行中的加载任务（backend → op），并发加载合并 */
   private ops = new Map<string, LoadOp>();
   private opPromises = new Map<string, Promise<void>>();
@@ -66,8 +74,13 @@ export class ResourceManager {
       evict_wait_timeout_ms: number;
       allow_evict_busy: boolean;
     },
+    /**
+     * 可注入探测源（测试用假读数）；缺省按 probe_interval 周期读真实 /proc。
+     * 注入时 interval 取注入者自己的配置，本处 resourcesCfg.probe_interval_ms 不再参与探测。
+     */
+    probe?: ResourceProbe,
   ) {
-    this.probe = new ResourceProbe(resourcesCfg.probe_interval_ms);
+    this.probe = probe ?? new ResourceProbe(resourcesCfg.probe_interval_ms);
   }
 
   start(): void {
@@ -99,11 +112,15 @@ export class ResourceManager {
   /** 采样各 ready 后端的实时驻留（准入/驱逐/面板共用一轮采样；进程表只扫一次 /proc） */
   private sampleResidents(): Map<string, ProcResident | null> {
     const out = new Map<string, ProcResident | null>();
+    // 先挑出要采样的后端：一个 ready 常驻进程都没有时不必扫整张 /proc
+    // （等待循环里 500ms 一轮，全表扫描不该白跑）
+    const targets = this.control
+      .listConfigs()
+      .map((c) => ({ name: c.name, rt: this.control.getRuntime(c.name) }))
+      .filter((x) => x.rt?.state === 'ready' && x.rt.pid);
+    if (!targets.length) return out;
     const table = scanProcTable();
-    for (const c of this.control.listConfigs()) {
-      const rt = this.control.getRuntime(c.name);
-      if (rt?.state === 'ready' && rt.pid) out.set(c.name, procResidentMb(rt.pid, table));
-    }
+    for (const t of targets) out.set(t.name, procResidentMb(t.rt!.pid!, table));
     return out;
   }
 
@@ -181,6 +198,9 @@ export class ResourceManager {
 
   /** 进程停止/启动失败：释放预留与加载锁 */
   release(backend: string): void {
+    // 记下释放时刻：进程刚退出时内核归还几十 GB 并非瞬时完成（exit_mmap + 页缓存回收），
+    // 准入循环据此把「无驱逐候选」判为在途释放而非死局，等读数跟上再复评
+    if (this.reserved.has(backend)) this.releasedAt.set(backend, nowMs());
     this.reserved.delete(backend);
     this.phases.delete(backend);
     this.releaseLoadLock(backend);
@@ -243,7 +263,9 @@ export class ResourceManager {
     }
 
     for (;;) {
-      const snap = this.probe.snapshot();
+      // 即时读数，不用周期缓存快照：卸载/退出的内存回升必须当轮就看见，
+      // 否则「刚把 victim 杀掉」下一轮仍按旧余量判定 → 误判无解直接 503
+      const snap = this.probe.refresh();
       const resident = this.sampleResidents();
       const reservedView = this.effectiveReserved(resident);
       const admission = checkAdmission({
@@ -280,6 +302,30 @@ export class ResourceManager {
       );
       const plan = planEviction(candidates, admission);
       if (candidates.length === 0) {
+        // 「无驱逐候选」不等于死局，两类在途占用都会自己把内存还回来：
+        // ① cli 型（一次性命令）按设计不参与驱逐——它的 permit 覆盖整个运行期、无常驻进程可停，
+        //    但跑完必然 release（预留随之解除），否则生图进程还没退出时新请求会被瞬时拒绝（实测 13ms）；
+        // ② 正在 drain / 刚刚 release 的后端——进程还在收割、或已退出但内核归还几十 GB 需要时间，
+        //    此时读数仍是旧的，等它就对了（实测线上：evict 后 2.2s / 7ms / 7ms 三连 503，
+        //    而内存 4s 后就被证明够用）。
+        const waiters = [
+          ...this.cliHolders(cfg.name).map((b) => ({ backend: b, reason: 'cli_running' as const })),
+          ...this.settlingHolders(cfg.name).map((b) => ({ backend: b, reason: 'memory_releasing' as const })),
+        ];
+        if (waiters.length) {
+          const sig = waiters.map((w) => `${w.backend}:${w.reason}`).join(',');
+          if (loggedPlan !== sig) {
+            loggedPlan = sig;
+            logger.info(
+              { backend: cfg.name, need_mb: need, free_mb: admission.free_mb, waiting_for: waiters },
+              'memory not fit yet, waiting for in-flight release instead of failing',
+            );
+          }
+          op.state = 'admitting';
+          op.victims = [];
+          await sleep(SETTLE_POLL_MS);
+          continue;
+        }
         const detail = this.blockedDetail(cfg, admission, snap, reservedView);
         op.state = 'failed';
         op.error = detail;
@@ -323,6 +369,46 @@ export class ResourceManager {
     }
   }
 
+  /**
+   * cli 瞬态占用者：持有着预留、且正在跑一次性进程（或排队）的 cli 后端。
+   * cli 不参与驱逐（无常驻进程可停），但预留随进程退出必然自动 release——
+   * 这种占用值得等其自然结束，而不是按「无可驱逐候选」立刻拒绝后来者。
+   */
+  private cliHolders(except: string): string[] {
+    const out: string[] = [];
+    for (const backend of this.reserved.keys()) {
+      if (backend === except) continue;
+      const c = this.control.getConfig(backend);
+      const rt = this.control.getRuntime(backend);
+      if (c?.type === 'cli' && ((rt?.inflight ?? 0) > 0 || (rt?.queued ?? 0) > 0)) out.push(backend);
+    }
+    return out;
+  }
+
+  /**
+   * 在途释放者：内存正在离开、但即时读数还没体现出来的后端。
+   * - `draining`：正在 drain / 收割进程组，驻留仍在，但已不会再服务；
+   * - 刚刚 release：进程已退出，内核归还几十 GB（exit_mmap + 页缓存回收）需要时间。
+   *
+   * 这两种状态下「无驱逐候选」不是死局——继续等比立刻 503 更对： victim 已经为本次加载
+   * 被杀掉了，回头却告诉用户资源不足，只能靠客户端重试撞进下一个 probe 周期才成功。
+   * 刚释放只记 SETTLE_RELEASE_MS 内的，超过就是真腾不出来，不再拖延失败。
+   */
+  private settlingHolders(except: string): string[] {
+    const out: string[] = [];
+    const now = nowMs();
+    for (const c of this.control.listConfigs()) {
+      if (c.name === except) continue;
+      if (this.control.getRuntime(c.name)?.state === 'draining') {
+        out.push(c.name);
+        continue;
+      }
+      const at = this.releasedAt.get(c.name);
+      if (at !== undefined && now - at <= SETTLE_RELEASE_MS) out.push(c.name);
+    }
+    return out;
+  }
+
   private blockedDetail(
     cfg: BackendConfig,
     admission: { need_mb: number; free_mb: number },
@@ -336,7 +422,9 @@ export class ResourceManager {
         const rt = this.control.getRuntime(c.name);
         return `${c.name} (mem ${reservedView.get(c.name)}MB, state ${rt?.state ?? 'unknown'}, evictable=${c.evictable !== false})`;
       });
+    const settling = this.settlingHolders(cfg.name);
     return `need ${admission.need_mb}MB (incl. margin), free ${admission.free_mb}MB of ${snap.mem_total_mb}MB` +
-      (blockers.length ? `; blocked by ${blockers.join('; ')}` : '; no evictable candidates');
+      (blockers.length ? `; blocked by ${blockers.join('; ')}` : '; no evictable candidates') +
+      (settling.length ? `; memory still releasing: ${settling.join(', ')}` : '');
   }
 }

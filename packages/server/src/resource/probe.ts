@@ -162,15 +162,21 @@ export function probeSnapshot(): ResourceSnapshot {
 
 /** 周期采集系统内存快照（统一内存主机，只看系统内存） */
 export class ResourceProbe {
-  private current: ResourceSnapshot = probeSnapshot();
+  private current: ResourceSnapshot;
   private timer?: NodeJS.Timeout;
 
-  constructor(private readonly intervalMs: number) {}
+  /** read 可注入（测试用假读数）；缺省为真实 /proc 读取 */
+  constructor(
+    private readonly intervalMs: number,
+    private readonly read: () => ResourceSnapshot = probeSnapshot,
+  ) {
+    this.current = this.read();
+  }
 
   start(): void {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      this.current = probeSnapshot();
+      this.current = this.read();
     }, this.intervalMs);
     this.timer.unref();
   }
@@ -181,11 +187,22 @@ export class ResourceProbe {
   }
 
   snapshot(): ResourceSnapshot {
-    // 快照过旧时即时刷新，保证准入判定新鲜
+    // 快照过旧时即时刷新，保证状态展示不至于太陈旧
     if (Date.now() - this.current.ts > this.intervalMs * 2) {
-      this.current = probeSnapshot();
+      this.refresh();
       logger.debug(this.current, 'resource snapshot refreshed on demand');
     }
+    return this.current;
+  }
+
+  /**
+   * 即时读取一次系统内存（并顺带刷新缓存）。
+   * **准入判定必须用它**，不能用周期快照：probe_interval（默认 5s）恰好在
+   * 「刚卸载一个大模型」这个最要紧的时刻过期——用旧余量判 not fit，
+   * 等于把刚腾出来的几十 GB 视作不存在（线上实测：evict 后连续 3 个 503）。
+   */
+  refresh(): ResourceSnapshot {
+    this.current = this.read();
     return this.current;
   }
 }
