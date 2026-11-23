@@ -17,6 +17,8 @@ import { StatsStore } from './stats/store.js';
 import { StatsWriter } from './stats/writer.js';
 import { purgeRetention } from './stats/queries.js';
 import { VoiceStore } from './voices/store.js';
+import { VideoStore } from './video/store.js';
+import { VideoJobManager } from './video/jobs.js';
 import { AuthManager } from './http/auth.js';
 import { SessionStore } from './http/sessions.js';
 import { registerRoutes, type AppDeps } from './http/routes.js';
@@ -41,6 +43,7 @@ export function createApp(configPath: string): AyaApp {
   const stats = new StatsWriter(store);
   stats.start();
   const voices = new VoiceStore(store.db, path.join(path.dirname(cfg.storage.path), 'voices'));
+  const videos = new VideoStore(store.db);
 
   const logDir = path.join(path.dirname(cfg.storage.path), 'logs');
   const backendLogCfg = (l: AppConfig['logs']): BackendLogConfig => ({
@@ -68,6 +71,14 @@ export function createApp(configPath: string): AyaApp {
   });
   managerRef = manager;
   const loadOps = new LoadOps(() => router, manager, resources);
+  const videoJobs = new VideoJobManager({
+    store: videos,
+    manager,
+    router: () => router,
+    config: () => cfg,
+    stats,
+    logDir,
+  });
 
   const app = Fastify({
     disableRequestLogging: true,
@@ -94,6 +105,8 @@ export function createApp(configPath: string): AyaApp {
     stats,
     store,
     voices,
+    videos,
+    videoJobs,
     auth,
     sessions,
     loadModel: (n, w, t) => loadOps.load(n, w, t),
@@ -154,6 +167,7 @@ export function createApp(configPath: string): AyaApp {
   async function listen(): Promise<string> {
     resources.start();
     manager.startIdleReaper();
+    videoJobs.start();
     startWatcher();
     retentionTimer = setInterval(() => {
       const n = purgeRetention(store, cfg.storage.retention_days);
@@ -191,6 +205,7 @@ export function createApp(configPath: string): AyaApp {
 
   async function shutdown(): Promise<void> {
     logger.info('shutting down');
+    await videoJobs.stop();
     await watcher?.close();
     if (retentionTimer) clearInterval(retentionTimer);
     await app.close();

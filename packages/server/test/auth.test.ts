@@ -51,6 +51,35 @@ describe('API Key 鉴权', () => {
     expect(res.status).toBe(401);
   });
 
+  it('401 回传 request id 并记录完整请求快照（凭据头存指纹不落明文）', async () => {
+    // 模拟典型错型「Key 字段粘贴了整套 Bearer 前缀」→ 实际发出双 Bearer
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer Bearer sk-wrong-abcdefg12345678',
+        'x-client-tag': 'sillytavern',
+      },
+      body: JSON.stringify({ model: 'm1', messages: [] }),
+    });
+    expect(res.status).toBe(401);
+    const rid = res.headers.get('x-aya-request-id');
+    expect(rid).toMatch(/^req_/); // 客户端拿着 id 就能查详情
+    await new Promise((r) => setTimeout(r, 400));
+    const detail = await (
+      await fetch(`${base}/api/v1/stats/requests/${rid}`, { headers: { authorization: 'Bearer sk-test-111' } })
+    ).json();
+    expect(detail.error).toBe('invalid_api_key');
+    // 快照 = method + URL + 全部请求头：双 Bearer / 小写 bearer / 多空格 / 长度不符，看前缀指纹即知
+    const snap = JSON.parse(detail.req_raw);
+    expect(snap.method).toBe('POST');
+    expect(snap.url).toBe('/v1/chat/completions');
+    expect(snap.headers['x-client-tag']).toBe('sillytavern');
+    expect(snap.headers.authorization).toMatch(/^Bearer Bearer…\d+\(\d+\)$/);
+    // 凭据只留指纹：完整 token 不落库（key_id 那套「不落明文」原则同样管住快照）
+    expect(detail.req_raw).not.toContain('abcdefg12345678');
+  });
+
   it('正确 Key → 200', async () => {
     const res = await fetch(`${base}/v1/models`, { headers: { authorization: 'Bearer sk-test-111' } });
     expect(res.status).toBe(200);

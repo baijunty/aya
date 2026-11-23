@@ -43,6 +43,10 @@ export function loadConfigFile(configPath: string): AppConfig {
   }
   const cfg = parseConfigText(text);
   cfg.storage.path = path.resolve(path.dirname(path.resolve(configPath)), cfg.storage.path);
+  // 视频成片目录缺省与 db/voices/logs 同级（storage 同目录 videos/）
+  cfg.video.dir = cfg.video.dir
+    ? path.resolve(path.dirname(path.resolve(configPath)), cfg.video.dir)
+    : path.join(path.dirname(cfg.storage.path), 'videos');
   return cfg;
 }
 

@@ -220,7 +220,7 @@ export function Requests() {
         </select>
         <select value={endpoint} onChange={(e) => { setEndpoint(e.target.value); setPage(1); }}>
           <option value="">全部端点</option>
-          {['chat', 'completion', 'embedding', 'image', 'asr', 'tts', 'systemone'].map((e) => (
+          {['chat', 'completion', 'embedding', 'image', 'asr', 'tts', 'systemone', 'video'].map((e) => (
             <option key={e} value={e}>{e}</option>
           ))}
         </select>

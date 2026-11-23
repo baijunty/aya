@@ -7,6 +7,7 @@
 ## 特性
 
 - **OpenAI 兼容转发**：`/v1/chat/completions`（含 SSE 流式）、`/v1/completions`、`/v1/embeddings`、`/v1/images/generations`、`/v1/images/edits`（参考图 multipart 或 JSON base64，经 `{ref_image}` 占位符注入 CLI 后端如 sd-cli `-r`）、`/v1/audio/transcriptions`（multipart 流式）、`/v1/audio/speech`（二进制流透传）。请求体流式透传不缓冲，OpenAI SDK 只改 `base_url` + `model` 即可使用。
+- **视频生成（任务制）**：`POST /v1/video` 提交（prompt + 可选参考图 + size 480p/720p/1080p + duration ≤10s，JSON base64 或 multipart）→ `202` 返回任务 → `GET /v1/video/{id}` 轮询进度 → `GET /v1/video/{id}/content` 取成片（webm/mp4）。MiniMax-H3 音视频联合生成；>720p 自动两阶段（草稿采样 + latent bicubic 潜空间放大精修）加速；SQLite 持久队列、单 GPU 串行消费、内存准入、保留期清理。详见 [docs/api-design.md](docs/api-design.md) A5c。
 - **llama.cpp 原生语音入口**：`POST /tts`（`input`/`prompt` 别名、`lang`、`voice`、`speaker_ref(_b64)`、`response_format`、`stream`、采样参数）与一行取音频的 `GET /tts?input=文本&voice=音色`——`voice` 传自定义音色 id/name 即克隆；请求体不带 `model`，网关按 `?model=` → `kind: tts` 的 `default` 模型路由，上游默认打服务根 `/tts`（`backend.endpoint_paths` 可改写到 `/v1/audio/speech`）。
 - **决策模型（System One）**：`/v1/systemone`（llama.cpp TypeSafe-compatible System One API）——`kind: decision` 模型对 `state` 回答 `choice`/`score`/`noul` 类型题，返回概率化决策（`answers` + `usage.input_tokens`），支持 `images`/`files` 图片输入（需 mmproj）；`/v1/models` 的 `architecture.output_modalities` 含 `decisions` 供客户端识别。
 - **后端进程托管**：配置命令拉起 llama.cpp / vLLM / 任意自带 OpenAI API 的推理进程；健康检查、按需冷启动、闲置超时优雅卸载（杀进程组确保内存释放）、崩溃退避重启、并发闸门与排队。

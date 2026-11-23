@@ -91,12 +91,12 @@
   （`--llm`）+ FLUX.2 VAE，且**必须**传官方 Qwen3.5 `tokenizer.json`（`--tokenizer`，
   其词表与 sd.cpp 内置 Qwen 词表不同）。默认 `--cfg-scale 3.0`、discrete 调度（flow shift 5）、
   20 步 euler；宽高需为 16 的倍数。仅文生图，后端 args 不配 `{ref_image}`。
-- Anima（CircleStone Labs × Comfy Org，动漫/插画向）：同为纯后端参数（sd.cpp docs/anima.md）。
-  组件为 2B Cosmos DiT + Qwen3-0.6B 文本编码器（`--llm` qwen_3_06b_base.safetensors）
-  + Qwen-Image VAE。官方三版本各注册一个 cli 后端与模型名按 `model` 路由：Base
-  （`--cfg-scale 6.0` euler 30 步）、Aesthetic（CFG 4-5，提示词勿堆 `score_*` 标签）、
-  Turbo（蒸馏版，CFG 必须 1.0、8-12 步——CFG=1 无引导通道，`negative_prompt` 不生效）。
-  仅文生图，后端 args 不配 `{ref_image}`。
+- MiniMax-H3-Image（MiniMax）：同为纯后端参数（sd.cpp docs/minimax_h3_image.md）。
+  组件为 pruned DiT（含六步 PDD 输出头）+ MiniMax-H3 Qwen3-VL-32B 文本编码器
+  （`--llm`，safetensors 自带 vision tower）+ H3-Image 专用 VAE（视频 VAE 不兼容）。
+  官方固定 `--cfg-scale 1.0`（蒸馏无引导通道，`negative_prompt` 不生效）、euler、
+  `--sigmas minimax-h3-image` 六步调度；尺寸向上对齐 32 倍数。文生图与参考图编辑共用
+  同一套权重，后端 args 配 `{ref_image}` 即同时服务 generations 与 edits。
 
 ### A5b. `POST /v1/images/edits` — 图片编辑
 
@@ -108,10 +108,88 @@
   `-r a.png -r b.png`，顺序保持）；请求无参考图时该 flag 连同占位符一并剔除，
   同一后端可同时服务 generations。
 - 响应与 A5 相同（`data[].b64_json`）；`req_summary` 额外记 `ref_images` 张数。
-- 后端 args 里没有 `{ref_image}` 的模型（如 MOSS-Image、Anima，sd.cpp 侧仅支持文生图）不消费参考图：
+- 后端 args 里没有 `{ref_image}` 的模型（如 MOSS-Image，sd.cpp 侧仅支持文生图）不消费参考图：
   edits 请求会按 prompt 正常出图但忽略上传的图片，选择模型时需自行区分。
 - Qwen-Image-2.1 编辑要求：文本编码器需带 vision tower（safetensors int8_convrot 自带；
   GGUF 文本编码器需配套 `--llm_vision` mmproj）。分辨率取 `size`，建议 32 的倍数。
+
+### A5c. `POST /v1/video` — 视频生成（任务制异步）
+
+视频生成动辄十几分钟，同步等待不现实，本端点为**任务制**（参照 Kling/Luma 形态）：
+提交返回 202 + 任务对象，轮询查状态，完成后取成片。任务持久化在 SQLite（重启不丢队列），
+编排在 `server/src/video/jobs.ts`（单 worker 串行消费，经 `acquireCli` 过并发闸门与内存准入）。
+
+| 端点 | 说明 |
+| --- | --- |
+| `POST /v1/video` | 提交任务 → `202` + task 对象 |
+| `GET /v1/video` | 任务列表（`?limit=&offset=`，新→旧） |
+| `GET /v1/video/:id` | 任务详情（`status`: queued/processing/succeeded/failed/canceled，`progress` 0-100，`stage`） |
+| `GET /v1/video/:id/content` | 下载成片（`video/webm` / `video/mp4`；未就绪 409） |
+| `DELETE /v1/video/:id` | queued 取消；终态删除任务与文件；processing 拒绝 409 |
+
+请求（JSON 或 multipart，multipart 的 `image` 为文件部分）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `model` | kind=video 的 default 模型 | 如 `minimax-h3-video` |
+| `prompt` | 必填 | 画面+声音描述（H3 音视频联合生成，自带音轨） |
+| `image` | — | 参考图（JSON base64 / dataURL，或 multipart 文件） |
+| `image_mode` | `reference` | 图像模式，见下「图像模式」：`reference`=参考引用；`first_frame`=首帧生成 |
+| `size` | `480p` | `480p`(864×480)/`720p`(1280×736)/`1080p`(1920×1088) 或 `WxH`（自动 32 对齐） |
+| `duration` | 5 | 秒，≤10；帧数向上对齐 17k+5 网格 @24fps（5s→124 帧） |
+| `draft_size` | 自动 | 两阶段草稿分辨率覆盖（见下） |
+| `format` | `webm` | `mp4` 由 ffmpeg 后转（libopenh264+aac） |
+| `seed` | -1 | |
+
+**分辨率两阶段**（>720p 的加速策略）：目标像素 ≤720p 单段直出；>720p 走 sd-cli 原生两阶段——
+草稿（默认 720p，可用 `draft_size` 降到 480p 换速度）采样后 `--hires --hires-upscaler "Latent (bicubic)"
+--hires-steps 4 --hires-denoising-strength 0.4` 在潜空间放大精修到目标（1080p 放大比 1.5×，训练域内）。
+`first_frame` 与两阶段互斥（sd.cpp 关键帧 + hires 不支持），提交时即 400。
+
+**图像模式**（`image_mode`，只传图不传该字段时**一律按 `reference` 处理**，想首帧必须显式声明）：
+
+| 模式 | 语义 | 权重 / sd-cli flag | 组合限制 |
+| --- | --- | --- | --- |
+| `reference`（缺省） | 参考引用：图作主体/风格条件，画面按 prompt 重新构图 | Ref2VA，`-r` | 可与 >720p 两阶段组合 |
+| `first_frame` | 首帧生成：图即视频第一帧，向后延展 | fl2va，`-i` | 与两阶段互斥（>720p 提交即 400） |
+
+校验规则：`first_frame` 未带图 → 400；`first_frame` + `size` >720p → 400（改 `reference` 或降尺寸）。
+首帧模式建议目标 `size` 与图片宽高比接近（差异大时首帧被拉伸到目标分辨率）。提交响应/任务详情
+的 `params.image_mode` 回显实际生效模式，可据此确认走的是哪条路。
+
+```bash
+# 首帧生成（JSON，base64 图）
+curl -X POST $BASE/v1/video -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"prompt":"镜头缓缓推进，海浪涌动","image":"data:image/png;base64,...",
+       "image_mode":"first_frame","duration":5}'
+
+# 参考引用（multipart 文件；不写 image_mode 即 reference）
+curl -X POST $BASE/v1/video -H "Authorization: Bearer $KEY" \
+  -F prompt="主体在雨中旋转，霓虹反光" -F image=@subject.png -F duration=5
+```
+
+**cli 后端占位符**（video 型用法，见 config.yaml `video-sdcpp-minimax-h3`）：
+`{dit_model}` 由网关按模式注入（参考图→`dit_model_ref2va` 字段，无图/首帧→`dit_model_fl2va`；
+字段名刻意避开 `dit_model`，否则被 interpolateArgs 的 cfg 同名字段抢先替换）；`{ref_flag}` 随模式取
+`-r`/`-i`，无图时与 `{ref_image}` 一并剔除；`{extra_args}` 展开两阶段的 `--hires` 参数组（新增的
+条件参数块占位符）。进度由 sd-cli 日志行解析（get_learned_condition→sampling→decode→saving）。
+
+**统计**：提交记 `endpoint=video`（202）；每次生成完成补记 `endpoint=video_generate`
+（latency=真实生成时长，看板按后端维度可下钻）。成片存 `video.dir`（缺省 storage 同目录 `videos/`），
+`video.retention_days`（默认 7）到期连文件带记录清理；`video.max_queue`（默认 32）限在途任务数，超出 429。
+
+**MiniMax-H3 实测基线**（gfx1151 统一内存，GPU 空闲整卡驻留，2026-11-16 经本端点跑通）：
+864×480×56 帧（2s）端到端 327s；864×480×124 帧（5s，缺省规格）874s ≈ 14.5 min（采样 ~13 min）。
+权重 51.5 GiB 整卡驻留，**不可加 `--offload-to-cpu`**（统一内存下双份驻留换页卡死）；
+与 flash_serve（RSS ~69 GiB / GTT ~23 GiB）**互斥**——共存时 ROCm 只剩 ~36 GiB，整卡与
+`--max-vram` 流送都会在 compute 缓冲分配处 OOM，需等它闲置自退。
+`required_memory` 57 GiB 参与准入（挡内存真不够的场景；flash_serve 的 GPU 占用要看 GTT 才知道）。
+
+**轮询语义**：`progress` 单调不回退。`stage` 依次为 `queued` → `starting`（spawn+权重加载，
+约占 1/3 墙钟，此段不细分）→ `encoding_text`(15) → `sampling`(20→58，按 sd-cli 的 `N/M - x.it`
+步数线性推进) → `sampling_done`(60) → `hires_sampling`(62→88，仅两阶段) → `decoding`(90) /
+`decoding_audio`(93) → `saving`(97) → `done`(100)。失败时 `status=failed` 且 `error` 带后端摘要，
+完整日志在 `data/logs/<backend>.log`。
 
 ### A6. `POST /v1/audio/transcriptions` — ASR（语音转文字）
 

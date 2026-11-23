@@ -7,6 +7,7 @@ const ENDPOINT_KINDS: Record<string, ModelKind[]> = {
   completion: ['completion', 'chat'],
   embedding: ['embedding'],
   image: ['image'],
+  video: ['video'],
   asr: ['asr'],
   tts: ['tts'],
   // llama.cpp /v1/systemone：仅原生决策模型（architecture.output_modalities 含 decisions）

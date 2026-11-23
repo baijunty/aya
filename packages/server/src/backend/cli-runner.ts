@@ -36,6 +36,11 @@ export interface CliRunOptions {
   vars?: Record<string, string>;
   /** 多产出模式：临时目录内的输出文件名模板（含 %d），如 output_%03d.png */
   outputPattern?: string;
+  /** 条件参数组：{extra_args} 占位符展开为这些 argv 元素（空/未给时占位符原位删除），
+   *  用于「有则整段带上、无则整段消失」的参数块（如 video 两阶段的 --hires 组） */
+  extraArgs?: string[];
+  /** 逐行回调 stdout/stderr（进度解析用；行不含换行符） */
+  onLine?: (line: string) => void;
 }
 
 /**
@@ -47,6 +52,7 @@ export interface CliRunOptions {
  *   {speaker_file}   参考音色：voice 命中的音色库文件，或请求上传的 speaker_ref/speaker_ref_b64；
  *                    两者都没有时连同前面的 flag 参数一并剔除
  *   {ref_image}      图片编辑参考图（可多张：为每张复制其前面的 flag，如 -r a.png -r b.png；无参考图时连同 flag 剔除）
+ *   {extra_args}     opts.extraArgs 逐元素展开（空时原位删除；用于条件参数块）
  *   {prompt}/{width}/{height}/{seed}/{batch_count}/...  由 opts.vars 注入
  *   其余 {xxx}       走 BackendConfig 字段插值（同 process 型）
  * stdout/stderr 归档到 data/logs/<backend>.log；超时 SIGTERM→5s 后 SIGKILL 整组。
@@ -113,6 +119,10 @@ export async function runCli(
         }
         continue;
       }
+      if (raw[i] === '{extra_args}') {
+        if (opts.extraArgs?.length) args.push(...opts.extraArgs);
+        continue;
+      }
       args.push(raw[i]!);
     }
     const log = backendLogStream(logDir, cfg.name);
@@ -171,6 +181,24 @@ export async function runCli(
     proc.stderr!.on('data', scan);
     proc.stdout!.pipe(log, { end: false });
     proc.stderr!.pipe(log, { end: false });
+
+    // 逐行进度回调：\r 与 \n 都算行尾（进度条用 \r 刷新，阶段日志用 \n）
+    if (opts.onLine) {
+      const onLine = opts.onLine;
+      let lineBuf = '';
+      const feed = (chunk: Buffer): void => {
+        lineBuf += chunk.toString('utf8');
+        if (lineBuf.length > 65536) lineBuf = lineBuf.slice(-8192); // 无换行的超长输出兜底
+        let idx: number;
+        while ((idx = lineBuf.search(/[\r\n]/)) >= 0) {
+          const line = lineBuf.slice(0, idx);
+          lineBuf = lineBuf.slice(idx + 1);
+          if (line.trim()) onLine(line);
+        }
+      };
+      proc.stdout!.on('data', feed);
+      proc.stderr!.on('data', feed);
+    }
 
     let timedOut = false;
     const timer = setTimeout(() => {

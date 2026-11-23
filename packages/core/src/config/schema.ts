@@ -134,7 +134,7 @@ export const modelSchema = z.object({
   name: z.string().min(1),
   aliases: z.array(z.string()).optional(),
   backend: z.string().min(1),
-  kind: z.enum(['chat', 'completion', 'embedding', 'image', 'asr', 'tts', 'decision']),
+  kind: z.enum(['chat', 'completion', 'embedding', 'image', 'asr', 'tts', 'decision', 'video']),
   /** /v1/models architecture.input_modalities 覆盖（如多模态决策模型 ["text","image"]）；缺省按 kind 默认 */
   input_modalities: z.array(z.string().min(1)).optional(),
   context_length: z.number().int().positive().optional(),
@@ -222,6 +222,16 @@ export const proxySchema = z.object({
   raw_log_max_bytes: p.raw_log_max_bytes ?? 8192,
 }));
 
+/**
+ * /v1/video 异步视频任务。dir 缺省在 loader 里按 storage.path 同目录的 videos/ 兜底
+ * （storage.path 的相对路径解析先于这里，见 loadConfigFile）。
+ */
+export const videoSchema = z.object({
+  dir: z.string().optional(),
+  retention_days: z.number().int().positive().default(7),
+  max_queue: z.number().int().positive().default(32),
+});
+
 export const appConfigSchema = z
   .object({
     server: serverSchema.default({}),
@@ -229,6 +239,7 @@ export const appConfigSchema = z
     logs: logsSchema.default({}),
     resources: resourcesSchema.default({}),
     proxy: proxySchema.default({}),
+    video: videoSchema.default({}),
     backends: z.array(backendSchema).default([]),
     models: z.array(modelSchema).default([]),
   })

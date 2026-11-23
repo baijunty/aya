@@ -654,7 +654,7 @@ function tryParseJson(buf: Buffer): Record<string, unknown> | undefined {
 }
 
 /** 图片文件魔数 → 扩展名（sd-cli 用 stb_image 按内容解码，扩展名仅示意；未知按 .png） */
-function imageExt(data: Buffer, mime?: string, filename?: string): string {
+export function imageExt(data: Buffer, mime?: string, filename?: string): string {
   if (data.subarray(0, 4).toString('hex') === '89504e47') return '.png';
   if (data.subarray(0, 3).toString('hex') === 'ffd8ff') return '.jpg';
   if (data.subarray(0, 4).toString('ascii') === 'RIFF' && data.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
@@ -668,7 +668,7 @@ function imageExt(data: Buffer, mime?: string, filename?: string): string {
 }
 
 /** JSON 请求里的 base64 参考图：字符串或其数组 → 落盘条目 */
-function decodeRefImages(v: unknown): { ext: string; data: Buffer }[] {
+export function decodeRefImages(v: unknown): { ext: string; data: Buffer }[] {
   const list = Array.isArray(v) ? v : v !== undefined && v !== null ? [v] : [];
   const refs: { ext: string; data: Buffer }[] = [];
   for (const item of list) {

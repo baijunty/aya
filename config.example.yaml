@@ -44,6 +44,11 @@ proxy:
   log_raw_on_error: true        # 失败请求记录原始请求体/上游错误响应头部（看板详情可见）
   raw_log_max_bytes: 8192       # 原始报文单侧记录上限，超出截断
 
+video:                    # /v1/video 任务制视频生成（可整段省略用缺省值）
+  dir: ./data/videos      # 成片落盘目录，缺省 <storage> 同级的 videos/
+  retention_days: 7       # 成片与任务记录保留天数，到期连文件带记录清理
+  max_queue: 32           # 在途任务上限（queued+processing），超出提交返回 429
+
 backends:
   # 托管进程型：网关拉起/健康检查/闲置卸载
   - name: qwen-vllm
@@ -318,34 +323,42 @@ backends:
     max_concurrency: 1
     required_memory: { mem_mb: 20480 }
 
-  # Anima（CircleStone Labs × Comfy Org，动漫/插画向）：sd.cpp docs/anima.md。
-  # 组件：2B Cosmos DiT + Qwen3-0.6B 文本编码器（--llm，qwen_3_06b_base.safetensors）
-  # + Qwen-Image VAE（qwen_image_vae.safetensors），采样 euler。
-  # 官方三版本可按 model 各挂一个后端：Base（CFG 4-6 / 30-50 步）、
-  # Aesthetic（审美微调，CFG 4-5，提示词别堆 score_*）、Turbo（蒸馏，CFG 必须 1.0、8-12 步，
-  # 此时无 CFG 通道、负面提示不生效）。仅文生图（-r 参考图仅 Flux Kontext/MiniMax-H3 消费）。
-  - name: anima-sdcpp
+  # MiniMax-H3-Image（MiniMax）：sd.cpp docs/minimax_h3_image.md。
+  # 组件：pruned DiT（含六步 PDD 输出头）+ MiniMax-H3 Qwen3-VL-32B 文本编码器
+  #（--llm，safetensors 自带 vision tower，无需 --llm_vision）+ H3-Image 专用 VAE
+  #（H3 视频 VAE / P-H3-Image VAE 不兼容）。官方固定 CFG 1.0（无引导通道，负面提示不生效）、
+  # euler、--sigmas minimax-h3-image 六步调度；尺寸向上对齐 32 倍数，1024² 起步。
+  # 文生图与参考图编辑共用同一套权重：-r {ref_image} 注入（≤16 张，按顺序编号 <Picture N>）。
+  - name: h3-image-sdcpp
     type: cli
     command: path/to/sd.cpp/build/bin/sd-cli
     args:
       - --diffusion-model
-      - path/to/models/anima/anima-base-v1.0.safetensors
+      - path/to/models/minimax_h3_image_pruned_int8_convrot.safetensors
       - --vae
-      - path/to/models/anima/qwen_image_vae.safetensors
+      - path/to/models/minimax_h3_image_vae_fp16.safetensors
       - --llm
-      - path/to/models/anima/qwen_3_06b_base.safetensors
+      - path/to/models/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
       - --cfg-scale
-      - "6.0"
+      - "1.0"
       - --steps
-      - "30"
+      - "6"
+      - --sigmas
+      - minimax-h3-image
       - --sampling-method
       - euler
       - --offload-to-cpu
       - --mmap
+      - --diffusion-fa
+      - --vae-tiling
+      - --max-vram
+      - "16"
+      - --rng
+      - cpu
+      - -r
+      - "{ref_image}"
       - -p
       - "{prompt}"
-      - -n
-      - "{negative_prompt}"
       - -W
       - "{width}"
       - -H
@@ -360,16 +373,73 @@ backends:
       LD_LIBRARY_PATH: /opt/rocm/lib:/opt/rocm/core/lib:path/to/sd.cpp/build/bin
       ROCM_PATH: /opt/rocm
       HIP_PATH: /opt/rocm
-    cli_timeout: 600s
+    cli_timeout: 1200s
     fail_on_output: ["no ROCm-capable device is detected", "failed to initialize ROCm"]
     max_concurrency: 1
-    required_memory: { mem_mb: 10240 }
+    # 统一内存主机实测（1024² 单图，全局占用峰值 14.5 GiB，--max-vram 16 约束 GTT 上卡切片）
+    required_memory: { mem_mb: 16384 }
+
+  # /v1/video 任务制视频生成用的 sd-cli 后端（MiniMax-H3 音视频；文生 / 首帧 / 参考图三模式）
+  # 占位符：{dit_model}=按模式注入的 DiT 路径（见下方 dit_model_fl2va / dit_model_ref2va），
+  # {ref_flag}=有图时的 -r（参考）或 -i（首帧）、无图时连同 {ref_image} 一起剔除，
+  # {extra_args}=>720p 时网关展开的两阶段 --hires 参数组（≤720p 时为空）。
+  - name: h3-video-sdcpp
+    type: cli
+    command: path/to/sd.cpp/build/bin/sd-cli
+    args:
+      - -M
+      - vid_gen
+      - --diffusion-model
+      - "{dit_model}"
+      - --vae
+      - path/to/models/minimax_h3_video_vae_fp16.safetensors
+      - --audio-vae
+      - path/to/models/minimax_h3_audio_vae_fp32.safetensors
+      - --llm
+      - path/to/models/qwen3vl_32b_minimax_h3_int8_convrot.safetensors
+      - --cfg-scale
+      - "1.0"
+      - --fps
+      - "{fps}"
+      - --video-frames
+      - "{frames}"
+      - --rng
+      - cpu
+      - --mmap
+      - --vae-tiling
+      - --model-args
+      - minimax_h3_attn_chunk_budget=1
+      - "{ref_flag}"
+      - "{ref_image}"
+      - "{extra_args}"
+      - -p
+      - "{prompt}"
+      - -W
+      - "{width}"
+      - -H
+      - "{height}"
+      - -s
+      - "{seed}"
+      - -o
+      - "{output_pattern}"
+    env:
+      LD_LIBRARY_PATH: /opt/rocm/lib:/opt/rocm/core/lib:path/to/sd.cpp/build/bin
+      ROCM_PATH: /opt/rocm
+      HIP_PATH: /opt/rocm
+    cli_timeout: 3600s          # 5s@480p 约 10~30 min，给足余量
+    fail_on_output: ["no ROCm-capable device is detected", "failed to initialize ROCm"]
+    max_concurrency: 1
+    queue_timeout: 3600s
+    required_memory: { mem_mb: 57344 }   # 权重 51.5 GiB 整卡驻留 + 激活余量
+    # 字段名刻意不叫 dit_model：interpolateArgs 会先用 cfg 同名字段替换 {dit_model} 占位符
+    dit_model_fl2va: path/to/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors
+    dit_model_ref2va: path/to/models/minimax_h3_ref2va_pruned_int8_convrot.safetensors
 
 models:
   - name: qwen2.5-7b-instruct
     aliases: ["gpt-4o-mini"]    # 现有客户端无缝接入
     backend: qwen-vllm
-    kind: chat                  # chat | completion | embedding | image | asr | tts | decision
+    kind: chat                  # chat | completion | embedding | image | asr | tts | decision | video
     context_length: 32768
   - name: qwen2.5-0.5b
     backend: qwen-llamacpp
@@ -393,10 +463,16 @@ models:
     aliases: ["moss-image-sft"]
     backend: moss-image-sdcpp
     kind: image
-  - name: anima                 # Anima Base（文生图，动漫/插画向；不支持 edits）
-    aliases: ["anima-base"]
-    backend: anima-sdcpp
+  - name: minimax-h3-image      # MiniMax-H3-Image（文生图 + 参考图编辑；CFG 1 / 6 步调度）
+    aliases: ["h3-image"]
+    backend: h3-image-sdcpp
     kind: image
+  - name: minimax-h3-video      # MiniMax-H3 音视频（/v1/video 任务制：prompt + 可选参考图 + size + duration）
+    aliases: ["h3-video"]
+    backend: h3-video-sdcpp
+    kind: video
+    input_modalities: ["text", "image"]
+    default: true
   - name: gpt-4o                # 纯转发上游：客户端 model=gpt-4o → 上游收到同名 model
     backend: openai-upstream
     kind: chat

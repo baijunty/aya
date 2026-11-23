@@ -10,7 +10,7 @@ export type BackendType = 'process' | 'remote' | 'cli' | 'passthrough';
  * decision = 原生决策模型（llama.cpp `POST /v1/systemone`，TypeSafe System One API）：
  * 对 state 回答带类型的题（choice/score/noul），只出概率化决策，不做文本生成。
  */
-export type ModelKind = 'chat' | 'completion' | 'embedding' | 'image' | 'asr' | 'tts' | 'decision';
+export type ModelKind = 'chat' | 'completion' | 'embedding' | 'image' | 'asr' | 'tts' | 'decision' | 'video';
 
 export interface HealthCheckConfig {
   path: string;
@@ -134,12 +134,23 @@ export interface LogsConfig {
   max_bytes: number;
 }
 
+/** /v1/video 异步视频任务（网关侧任务队列，见 server/src/video/） */
+export interface VideoConfig {
+  /** 成片目录；缺省 <storage 同目录>/videos */
+  dir: string;
+  /** 成片与任务记录保留天数，超期删除文件并清记录 */
+  retention_days: number;
+  /** 排队中 + 生成中任务上限，超出提交返回 429 */
+  max_queue: number;
+}
+
 export interface AppConfig {
   server: ServerConfig;
   storage: StorageConfig;
   logs: LogsConfig;
   resources: ResourcesConfig;
   proxy: ProxyConfig;
+  video: VideoConfig;
   backends: BackendConfig[];
   models: ModelConfig[];
 }
