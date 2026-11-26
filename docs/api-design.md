@@ -14,11 +14,11 @@
 
 - **Base URL**：`http://<host>:<port>`（默认 `127.0.0.1:8000`）。客户端把 OpenAI SDK 的 `base_url` 指到这里即可。
 - **鉴权**：两套凭据各管一面，不交叉。
-  - **API Key（`server.api_keys`）→ 数据面 `/v1/*`**：非空时必须 `Authorization: Bearer <key>`，否则 401 `invalid_api_key`；**为空即不校验，`/v1/*` 直接放行**（本地默认）。登录会话不参与数据面鉴权——没配 Key 时程序化调用绝不会被要求「先登录」。
+  - **API Key（`server.api_keys`）→ 数据面 `/v1/*`**：非空时必须 `Authorization: Bearer <key>`，否则 401 `invalid_api_key`；**为空即不校验，`/v1/*` 直接放行**（本地默认）。登录会话不参与数据面鉴权——没配 Key 时程序化调用绝不会被要求「先登录」。**唯一例外：`GET /v1/models` 不校验 Key**（模型列表是发现型接口，客户端拿到 Key 之前也该能列一遍；数据面其余端点、含 `/v1/tts` 与 `/v1/audio/*`，鉴权不变）。
   - **登录会话（`server.ui_auth`）→ 管理面 `/api/v1/*`**：配置后看板必须登录（`aya_session` Cookie，HttpOnly），未登录 401 `session_expired`，前端据此弹登录页。**凭据不互用**：配了 `ui_auth` 后 Bearer Key 也进不了 `/api/v1/*`（401 `session_expired`，message 里点明 Key 只用于 `/v1`）；未配 `ui_auth` 时管理面退回 `api_keys`，两者都没配才放开。
-  - `/healthz`、`/api/v1/auth/login|logout` 与静态前端资源（`/`、`/assets/*`）不鉴权。监听非环回地址而某一面完全无凭据时，启动日志打 WARN。
+  - `/healthz`、`GET /v1/models`、`/api/v1/auth/login|logout` 与静态前端资源（`/`、`/assets/*`）不鉴权。监听非环回地址而某一面完全无凭据时，启动日志打 WARN。
 - **请求 ID**：网关为每个 `/v1` 请求生成 `request_id`，响应头回 `X-Aya-Request-Id`，同时落库，供明细下钻。
-- **命中回显**：响应头另带 `X-Aya-Model`（路由到的网关模型名）与 `X-Aya-Backend`（后端名）。不带 `model` 的端点（llama.cpp 的 `POST /tts`、`GET /tts?input=`）靠 default 兜底，到底谁念的看这两个头。
+- **命中回显**：响应头另带 `X-Aya-Model`（路由到的网关模型名）与 `X-Aya-Backend`（后端名）。不带 `model` 的端点（llama.cpp 形态的 `POST /v1/tts`、`GET /v1/tts?input=`）靠 default 兜底，到底谁念的看这两个头。
 - **透传**：`/v1/*` 的请求体、应答体、状态码、关键响应头原样透传；仅注入/覆盖必要头（见各接口）。
 - **错误体**（网关自身产生）：
   ```json
@@ -32,11 +32,12 @@
 
 所有接口按请求 `model` 路由到后端；`model` 支持别名解析。请求体流式透传，响应按下表回传。
 
-> 例外：llama.cpp 原生的 `POST /tts` 挂在服务根（见 A8c），请求体里根本没有 `model`——路由与上游路径都由网关补齐。
+> 例外一：llama.cpp 原生的语音入口 `POST /v1/tts`（见 A8c）请求体里根本没有 `model`——路由与上游路径都由网关补齐。
+> 例外二：`GET /v1/models` 不鉴权（见 §0）。
 
-### A1. `GET /v1/models` — 模型列表
+### A1. `GET /v1/models` — 模型列表（不鉴权）
 
-返回已启用模型（OpenAI 格式）。
+返回已启用模型（OpenAI 格式）。配了 `api_keys` 时本接口也不要求 Bearer：客户端列模型不需要凭据，带不带 Key 都回 200。
 
 ```json
 {
@@ -221,16 +222,16 @@ curl -X POST $BASE/v1/video -H "Authorization: Bearer $KEY" \
 
 样本存 `data/voices/<id>.<ext>`，元数据在 SQLite `voices` 表。`/v1/audio/speech` 的 `voice` 按 id 精确匹配，未命中再按 name（大小写不敏感）；都不存在 → 404 `voice_not_found`。
 
-### A8c. `POST /tts` / `GET /tts?input=` — llama.cpp 原生语音合成
+### A8c. `POST /v1/tts` / `GET /v1/tts?input=` — llama.cpp 原生语音合成
 
-对齐 llama.cpp server 的 `POST /tts`（[tools/server/README.md](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)）；`/v1/tts` 为等价入口。响应是上游音频字节（`audio/wav` 等）原样透传，因此 `curl -o out.wav` 直接得到语音文件。
+请求形态对齐 llama.cpp server 的 `POST /tts`（[tools/server/README.md](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)），但**入口收在网关的 `/v1` 下**——服务根不再挂 `/tts`（llama.cpp 客户端把 base 后的路径写成 `/v1/tts` 即可，其余照旧）。响应是上游音频字节（`audio/wav` 等）原样透传，因此 `curl -o out.wav` 直接得到语音文件。
 
 与 `/v1/audio/speech` 的两点实质差别，网关各自做了适配：
 
-| | `/v1/audio/speech`（OpenAI） | `/tts`（llama.cpp） |
+| | `/v1/audio/speech`（OpenAI） | `/v1/tts`（llama.cpp 形态） |
 |---|---|---|
 | 路由依据 | 请求体 `model` | 请求体不带 `model`（一个实例只挂一个 TTS 模型）→ 依次取 JSON/multipart 的 `model` 字段、`?model=`，都没有时用 `kind: tts` 中标了 `default: true` 的模型；仍无 → 400 `missing_model`（提示怎么写） |
-| 上游挂载路径 | `base_url` 下的 `/v1/audio/speech` | **服务根** `/tts`（llama.cpp 不在 `/v1` 下挂它）；上游只有 OpenAI 形态时用 `backend.endpoint_paths: { tts: "/v1/audio/speech" }` 改写 |
+| 上游挂载路径 | `base_url` 下的 `/v1/audio/speech` | **上游服务根** `/tts`（llama.cpp 不在 `/v1` 下挂它；网关入口在 `/v1` 与此无关）；上游只有 OpenAI 形态时用 `backend.endpoint_paths: { tts: "/v1/audio/speech" }` 改写 |
 
 请求参数（JSON；文本缺失 → 400 `missing_input`）：
 
@@ -246,17 +247,17 @@ curl -X POST $BASE/v1/video -H "Authorization: Bearer $KEY" \
 
 ```shell
 # 1) llama.cpp 原生形态
-curl -X POST http://127.0.0.1:8000/tts \
+curl -X POST http://127.0.0.1:8000/v1/tts \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen3-tts","input":"你好，这句由网关后面的 TTS 模型念出来。","lang":"zh"}' \
   -o out.wav
 
 # 2) ?input= 简版：一行 curl（或浏览器）直接拿语音文件，响应带 Content-Disposition: attachment
 #    voice 可以是模型自带音色名，也可以是 POST /v1/audio/voices 上传过的音色 id / name（=克隆）
-curl -OJ "http://127.0.0.1:8000/tts?input=%E4%BD%A0%E5%A5%BD&model=qwen3-tts&voice=voice_1a2b3c4d5e6f"
+curl -OJ "http://127.0.0.1:8000/v1/tts?input=%E4%BD%A0%E5%A5%BD&model=qwen3-tts&voice=voice_1a2b3c4d5e6f"
 
 # 3) multipart 上传参考音色
-curl -X POST http://127.0.0.1:8000/tts \
+curl -X POST http://127.0.0.1:8000/v1/tts \
   -F "model=qwen3-tts" -F "input=用这个声音念一遍" \
   -F "speaker_ref=@/path/to/reference.wav;type=audio/wav" -o out.wav
 ```
@@ -542,7 +543,7 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 
 | HTTP | type | code | 触发 |
 |---|---|---|---|
-| 400 | invalid_request_error | missing_model | 缺 `model` 或 JSON 非法（`/tts` 没给 model 且该 kind 无 `default` 模型时也是它） |
+| 400 | invalid_request_error | missing_model | 缺 `model` 或 JSON 非法（`/v1/tts` 没给 model 且该 kind 无 `default` 模型时也是它） |
 | 400 | invalid_request_error | missing_input | 语音合成拿不到待合成文本（`input`/`prompt`/`text`/`?input=` 全缺） |
 | 400 | invalid_request_error | endpoint_kind_mismatch | 接口与模型 kind 不符 |
 | 401 | authentication_error | invalid_api_key | 数据面 `/v1/*`：配了 `api_keys` 但 Bearer 缺失/错误（数据面只认 Key，会话不算） |
@@ -573,4 +574,6 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 - `usage` 依赖上游遵循 `stream_options.include_usage`；上游不带 usage 时走本地估算（流式对累计的增量文本编码 completion tokens）并打 `tokens_estimated` 标记。
 - 上游回 `gzip/deflate/br/zstd` 压缩响应（远端 API 的常态）时，网关只为统计解一份明文，转发给客户端的字节流与 `content-encoding` 头原样保留，由客户端自行解压；`resp_bytes` 记压缩后的线上字节数。
 - 扩展字段（`context_length`、`X-Aya-Request-Id`、`X-Aya-Model`、`X-Aya-Backend`、`/api/v1/*`）均为增量，不影响标准 OpenAI 客户端。
-- llama.cpp 原生 `POST /tts`（及 `GET /tts?input=`）与 OpenAI 的 `/v1/audio/speech` 并存：前者请求体不带 `model`，网关按「请求体字段 → `?model=` → `kind: tts` 的 `default` 模型」路由；上游路径默认取服务根 `/tts`（llama.cpp 的挂载位置），只有 OpenAI 形态的上游用 `backend.endpoint_paths` 改写到 `/v1/audio/speech`。
+- llama.cpp 原生形态的 `POST /v1/tts`（及 `GET /v1/tts?input=`）与 OpenAI 的 `/v1/audio/speech` 并存：前者请求体不带 `model`，网关按「请求体字段 → `?model=` → `kind: tts` 的 `default` 模型」路由；上游路径默认取上游服务根 `/tts`（llama.cpp 的挂载位置，与网关入口在 `/v1` 下无关），只有 OpenAI 形态的上游用 `backend.endpoint_paths` 改写到 `/v1/audio/speech`。
+- 语音入口统一在 `/v1` 下：服务根 `/tts` 已撤销（无路由，404），原直连 `/tts` 的 llama.cpp 客户端改指 `/v1/tts`。
+- `GET /v1/models` 不校验 API Key（发现型接口），数据面其余端点鉴权不变。

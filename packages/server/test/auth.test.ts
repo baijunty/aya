@@ -39,15 +39,24 @@ afterAll(async () => {
 });
 
 describe('API Key 鉴权', () => {
-  it('无 Key → 401', async () => {
+  it('GET /v1/models 免 Key：模型列表是发现型接口，配了 api_keys 也放行', async () => {
     const res = await fetch(`${base}/v1/models`);
+    expect(res.status).toBe(200);
+    const j = await res.json();
+    expect(j.data.map((m: { id: string }) => m.id)).toContain('m1');
+    // 放开的只有这一个 GET：同机的其余数据面端点照旧要 Key
+    expect((await fetch(`${base}/v1/audio/voices`)).status).toBe(401);
+  });
+
+  it('无 Key → 401', async () => {
+    const res = await fetch(`${base}/v1/audio/voices`);
     expect(res.status).toBe(401);
     const j = await res.json();
     expect(j.error.code).toBe('invalid_api_key');
   });
 
   it('错误 Key → 401', async () => {
-    const res = await fetch(`${base}/v1/models`, { headers: { authorization: 'Bearer wrong' } });
+    const res = await fetch(`${base}/v1/audio/voices`, { headers: { authorization: 'Bearer wrong' } });
     expect(res.status).toBe(401);
   });
 
@@ -81,7 +90,7 @@ describe('API Key 鉴权', () => {
   });
 
   it('正确 Key → 200', async () => {
-    const res = await fetch(`${base}/v1/models`, { headers: { authorization: 'Bearer sk-test-111' } });
+    const res = await fetch(`${base}/v1/audio/voices`, { headers: { authorization: 'Bearer sk-test-111' } });
     expect(res.status).toBe(200);
   });
 
@@ -179,13 +188,14 @@ models:
     expect(cookie).toMatch(/^aya_session=[0-9a-f]{64}$/);
 
     // Cookie 放行管理 API；数据面 /v1 只认 Key，会话进不去
+    // （/v1/models 是唯一免鉴权的 GET，用它测不出「凭据不互用」，故走 /v1/audio/voices）
     const me = await fetch(`${base2}/api/v1/auth/me`, { headers: { cookie } });
     expect(me.status).toBe(200);
     const meJ = await me.json();
     expect(meJ.user).toBe('admin');
     expect(meJ.via).toBe('session');
     expect((await fetch(`${base2}/api/v1/backends`, { headers: { cookie } })).status).toBe(200);
-    const v1ViaCookie = await fetch(`${base2}/v1/models`, { headers: { cookie } });
+    const v1ViaCookie = await fetch(`${base2}/v1/audio/voices`, { headers: { cookie } });
     expect(v1ViaCookie.status).toBe(401);
     expect((await v1ViaCookie.json()).error.code).toBe('invalid_api_key');
 
@@ -263,11 +273,11 @@ models:
   });
 
   it('/v1 不带任何凭据 → 放行（Key 未配置即不校验）', async () => {
-    expect((await fetch(`${base3}/v1/models`)).status).toBe(200);
+    expect((await fetch(`${base3}/v1/audio/voices`)).status).toBe(200);
   });
 
   it('/v1 带任意 Bearer → 放行，且不被要求登录会话', async () => {
-    const r = await fetch(`${base3}/v1/models`, { headers: { authorization: 'Bearer sk-whatever' } });
+    const r = await fetch(`${base3}/v1/audio/voices`, { headers: { authorization: 'Bearer sk-whatever' } });
     expect(r.status).toBe(200);
     const chat = await fetch(`${base3}/v1/chat/completions`, {
       method: 'POST',
@@ -293,7 +303,7 @@ models:
     expect((await fetch(`${base3}/api/v1/voices`, { headers: { cookie } })).status).toBe(200);
     // 本例未配 Key，数据面本来就放开，带不带会话都是 200；
     // 会话本身进不了数据面见上一套（配了 Key 时 cookie → 401 invalid_api_key）。
-    expect((await fetch(`${base3}/v1/models`, { headers: { cookie } })).status).toBe(200);
+    expect((await fetch(`${base3}/v1/audio/voices`, { headers: { cookie } })).status).toBe(200);
   });
 
   it('两面全放开时 /api/v1 也放行（本地默认）', async () => {
@@ -316,7 +326,7 @@ models:
     const addr = aya4.app.server.address();
     const base4 = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
     try {
-      expect((await fetch(`${base4}/v1/models`)).status).toBe(200);
+      expect((await fetch(`${base4}/v1/audio/voices`)).status).toBe(200);
       expect((await fetch(`${base4}/api/v1/backends`)).status).toBe(200);
     } finally {
       await aya4.shutdown();

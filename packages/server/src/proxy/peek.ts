@@ -1,5 +1,6 @@
 import { PassThrough, Readable } from 'node:stream';
 import Busboy from 'busboy';
+import { AyaErrors } from '@aya/core';
 
 export interface PeekedRequest {
   /** 已提取 model 的完整请求流（可直接转发） */
@@ -18,15 +19,20 @@ export interface PeekedRequest {
   voice?: string;
   /** tts：参考音色字节（speaker_ref_b64 / multipart speaker_ref 解出来；HTTP 上游用不着） */
   speakerRef?: { ext: string; data: Buffer };
-  /** 网关自行合成的请求体长度：GET /tts?input= 的客户端没有 Content-Length */
+  /** 网关自行合成的请求体长度：GET /v1/tts?input= 的客户端没有 Content-Length */
   bodyBytes?: number;
 }
 
 const PEEK_MAX = 256 * 1024;
 
+/** multipart 缓冲上限的兜底值，与 config schema 里 proxy.max_upload_bytes 的默认一致 */
+const DEFAULT_MAX_UPLOAD_BYTES = 104_857_600;
+
 export interface PeekOptions {
   /** 原始头部捕获上限（字节）；0/缺省 = 不捕获 */
   maxRawBytes?: number;
+  /** multipart 窥探阶段的缓冲上限（字节）：超限以 413 拒绝，防止超大请求体撑爆内存 */
+  maxUploadBytes?: number;
 }
 
 /** 去掉 NUL/控制字符，避免二进制混入文本日志 */
@@ -262,29 +268,66 @@ function peekJson(raw: NodeJS.ReadableStream, opts: PeekOptions): Promise<Peeked
   });
 }
 
+/**
+ * multipart 窥探：busboy 作为 raw 的唯一消费者，边读边把全部字节留在内存前缀里；
+ * 拿到 model（或流结束 / 空闲超时 / 超限）后，用「前缀 + 剩余流」重建可转发体。
+ *
+ * 为什么不能 tee（raw 同时 pipe 给 out 和 busboy，旧实现的做法）：
+ * out 在 forward() 开始消费前没人读，PassThrough 默认 16KB 缓冲一满，pipe 就把
+ * raw 整个 pause 掉——busboy 只读到文件部分的开头，排在图片后面的 model 字段
+ * 永远解析不到，只能干等超时后以 missing_model 400。DSH 插件的改图请求正是
+ * image → prompt → model 顺序，1.7MB 的图必踩。字段顺序由客户端说了算，
+ * 网关无法假设 model 在前，所以必须把整个 body 读完才下结论。
+ *
+ * 缓冲受 maxUploadBytes 约束（超限 413）；model 一到即放行，之后的字节直接
+ * 流给重建出的转发流，不再多占内存。
+ */
 function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: PeekOptions): Promise<PeekedRequest> {
-  return new Promise((resolve) => {
-    const out = new PassThrough();
-    raw.pipe(out); // 原样转发，busboy 只观察
+  return new Promise((resolve, reject) => {
+    const maxBytes = opts.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
+    const maxRaw = opts.maxRawBytes ?? 0;
+    const prefix: Buffer[] = [];
+    let prefixSize = 0;
+    const rawChunks: Buffer[] = [];
+    let rawSize = 0;
     let model: string | undefined;
     let uploadBytes = 0;
     let settled = false;
-    const maxRaw = opts.maxRawBytes ?? 0;
-    const rawChunks: Buffer[] = [];
-    let rawSize = 0;
-    if (maxRaw) {
-      const cap = (c: Buffer): void => {
-        if (rawSize < maxRaw) {
-          rawChunks.push(c);
-          rawSize += c.length;
-        }
-      };
-      raw.on('data', cap);
-      raw.on('end', () => raw.off('data', cap));
-    }
-    const finish = (): void => {
+    let body: PassThrough | undefined;
+    let bb: ReturnType<typeof Busboy> | undefined;
+
+    // 空闲兜底：客户端 3 秒不吐字节才放行（model 可能未出现 → 路由层报 missing_model）。
+    // 有数据就续期——慢链路传大文件不该被误判成缺 model。
+    const timer = setTimeout(() => finish(), 3000).unref();
+
+    const onData = (c: Buffer): void => {
+      prefix.push(c);
+      prefixSize += c.length;
+      if (maxRaw && rawSize < maxRaw) {
+        rawChunks.push(c);
+        rawSize += c.length;
+      }
+      timer.refresh();
+      if (prefixSize > maxBytes) finish(AyaErrors.payloadTooLarge(maxBytes));
+    };
+
+    const finish = (err?: Error): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      raw.off('data', onData);
+      if (bb) raw.unpipe(bb);
+      if (err) {
+        (raw as Readable).destroy();
+        reject(err);
+        return;
+      }
+      // 重建转发流：已缓冲的前缀 + 尚未读到的剩余部分（raw 已 end 则到此为止）
+      const out = new PassThrough();
+      body = out;
+      for (const c of prefix) out.write(c);
+      if ((raw as Readable).readableEnded) out.end();
+      else raw.pipe(out);
       resolve({
         body: out,
         model,
@@ -295,8 +338,15 @@ function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: Pe
           : undefined,
       });
     };
+
+    raw.on('data', onData);
+    raw.on('error', (e) => {
+      // 放行后 raw 才出错：把错误接到已交出去的转发流上，别让下游干等
+      if (settled) body?.destroy(e);
+      else finish(e);
+    });
     try {
-      const bb = Busboy({ headers: { 'content-type': contentType } });
+      bb = Busboy({ headers: { 'content-type': contentType } });
       raw.pipe(bb);
       bb.on('field', (name: string, val: string) => {
         if (name === 'model' && model === undefined) {
@@ -310,11 +360,10 @@ function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: Pe
         });
         file.resume();
       });
-      bb.on('close', finish);
-      bb.on('error', finish);
+      bb.on('close', () => finish());
+      bb.on('error', () => finish());
     } catch {
       finish();
     }
-    setTimeout(finish, 3000).unref();
   });
 }

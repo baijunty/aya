@@ -39,7 +39,7 @@ export interface ForwardContext {
   keyId?: string;
   voices?: VoiceStore;
   /**
-   * 网关自行合成请求体的请求（GET /tts?input=…）：客户端没有 body，
+   * 网关自行合成请求体的请求（GET /v1/tts?input=…）：客户端没有 body，
    * 下发时方法改 POST，Content-Type / Content-Length 按合成后的 JSON 重算。
    */
   rewrite?: { method?: string; contentType?: string; contentLength?: number };
@@ -77,7 +77,7 @@ export async function forward(
   const requestId = newRequestId();
   const tsStart = Date.now();
   reply.header('X-Aya-Request-Id', requestId);
-  // 实际选中了谁：不带 model 的端点（llama.cpp 的 /tts）靠 default 兜底，调用方需要能确认
+  // 实际选中了谁：不带 model 的端点（/v1/tts）靠 default 兜底，调用方需要能确认
   reply.header('X-Aya-Model', model.name);
   reply.header('X-Aya-Backend', backend.name);
 
@@ -176,7 +176,7 @@ export async function forward(
     // Transfer-Encoding: chunked。而 gufo 不实现 chunked 请求体，收到该头直接
     // 400 malformed request（gufo src/cli/serve/http_server.cpp ParseContentLength）。
     // body 是逐字节透传的，客户端声明的长度就是上游要读的长度。
-    // 网关合成过请求体（GET /tts?input=）：客户端没带 body，长度与类型都按合成结果重算
+    // 网关合成过请求体（GET /v1/tts?input=）：客户端没带 body，长度与类型都按合成结果重算
     if (ctx.rewrite?.contentType) headers['content-type'] = ctx.rewrite.contentType;
     const rawClientLen = req.headers['content-length'];
     const clientLen = Array.isArray(rawClientLen) ? rawClientLen[0] : rawClientLen;
@@ -224,7 +224,7 @@ export async function forward(
     }
     const respCt = String(respHeaders['content-type'] ?? '');
     isStream = isStream || respCt.includes('text/event-stream');
-    // GET /tts?input= 的语义是「给我个语音文件」：补 Content-Disposition 让浏览器 / curl -O 直接落盘。
+    // GET /v1/tts?input= 的语义是「给我个语音文件」：补 Content-Disposition 让浏览器 / curl -O 直接落盘。
     // POST 客户端自己 -o，不加；上游已给的头不覆盖。
     if (
       endpoint === 'tts' && req.method === 'GET' &&
@@ -443,7 +443,7 @@ export async function forwardCli(
   const requestId = newRequestId();
   const tsStart = Date.now();
   reply.header('X-Aya-Request-Id', requestId);
-  // 实际选中了谁：不带 model 的端点（llama.cpp 的 /tts）靠 default 兜底，调用方需要能确认
+  // 实际选中了谁：不带 model 的端点（/v1/tts）靠 default 兜底，调用方需要能确认
   reply.header('X-Aya-Model', model.name);
   reply.header('X-Aya-Backend', backend.name);
   const clientAddr =
@@ -559,11 +559,11 @@ export async function forwardCli(
         });
       };
     } else {
-      // tts：文本按 llama.cpp 语义取 input → prompt → text（/tts 入口已在网关归一为 peeked.input，
+      // tts：文本按 llama.cpp 语义取 input → prompt → text（/v1/tts 入口已在网关归一为 peeked.input，
       // 从 /v1/audio/speech 走到这里时再自己取一遍）
       const ctype = String(req.headers['content-type'] ?? '');
       let inputText: string | undefined = peeked.input;
-      // voice 有两个来源：网关已归一的（/tts 入口，含 ?voice=），或本函数自己从请求体里取的
+      // voice 有两个来源：网关已归一的（/v1/tts 入口，含 ?voice=），或本函数自己从请求体里取的
       let voice: string | undefined = peeked.voice;
       let speakerRef = peeked.speakerRef;
       if (inputText === undefined) {
@@ -607,7 +607,7 @@ export async function forwardCli(
           .code(200)
           .header('content-type', outType)
           .header('content-length', respBytes);
-        // GET /tts?input= 形态：落成语音文件
+        // GET /v1/tts?input= 形态：落成语音文件
         if (req.method === 'GET') out.header('content-disposition', audioDisposition(outType, requestId));
         out.send(r.output);
       };

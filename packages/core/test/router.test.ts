@@ -121,7 +121,7 @@ describe('ModelRouter', () => {
   });
 });
 
-describe('缺省模型（不带 model 的端点，如 llama.cpp 的 /tts）', () => {
+describe('缺省模型（不带 model 的端点，如 /v1/tts）', () => {
   it('kind 内没有 default → undefined；标了 default → 命中；disabled 不算', () => {
     const base = parseConfigText(`
 backends:

@@ -56,7 +56,7 @@ export class ModelRouter {
 
   /**
    * 该 kind 的缺省模型（模型上标了 `default: true`）；没有则 undefined。
-   * 供「请求体不带 model」的端点定位目标（llama.cpp 的 POST /tts 只挂一个模型，没有 model 字段）。
+   * 供「请求体不带 model」的端点定位目标（`POST /v1/tts` 只挂一个模型，没有 model 字段）。
    */
   defaultModelForKind(kind: ModelKind): ModelConfig | undefined {
     for (const m of this.byName.values()) {

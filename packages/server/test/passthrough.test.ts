@@ -47,6 +47,7 @@ models:
   - { name: mock-enc-zstd, backend: pt-keyed, kind: chat }
   - { name: mock-encfail-gzip, backend: pt-keyed, kind: chat }
   - { name: mock-nousage, backend: pt-keyed, kind: chat }
+  - { name: pt-image, backend: pt-keyed, kind: image }
 `,
   );
   aya = createApp(cfgPath);
@@ -74,7 +75,7 @@ async function chat(model: string, auth?: string) {
 
 describe('passthrough 纯转发后端', () => {
   it('网关鉴权照常生效：无 Key → 401', async () => {
-    const res = await fetch(`${base}/v1/models`);
+    const res = await fetch(`${base}/v1/audio/voices`);
     expect(res.status).toBe(401);
   });
 
@@ -139,6 +140,27 @@ describe('passthrough 纯转发后端', () => {
     const u = await fetch(`${base}/api/v1/models/pt-chat/unload`, { method: 'POST', headers: h });
     expect(u.status).toBe(200);
     expect((await u.json()).status).toBe('noop');
+  });
+
+  it('改图 multipart（image → prompt → model 顺序）：路由成功，上游收到完整图片与 model', async () => {
+    // 回归：DSH 插件的改图请求把 model 排在图片之后；旧 peek 的 tee 背压让 busboy
+    // 读不到 model → 3 秒超时 → 400 missing_model。网关必须对字段顺序健壮。
+    const img = Buffer.alloc(1700 * 1024, 0x5a);
+    const fd = new FormData();
+    fd.append('image', new Blob([img], { type: 'image/png' }), 'a.png');
+    fd.append('prompt', '把背景换成星空');
+    fd.append('model', 'pt-image');
+    const t0 = Date.now();
+    const res = await fetch(`${base}/v1/images/edits`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer sk-gw-own' },
+      body: fd,
+    });
+    const j = await res.json();
+    expect(res.status).toBe(200);
+    expect(Date.now() - t0).toBeLessThan(2500); // 不再靠 3 秒超时放行
+    expect(j.model_field).toBe('pt-image');
+    expect(Number(j.received_bytes)).toBeGreaterThan(img.length); // 图片完整到达上游
   });
 });
 

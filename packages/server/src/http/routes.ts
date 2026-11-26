@@ -86,7 +86,7 @@ const ENDPOINT_BY_PATH: Record<string, string> = {
 };
 
 /**
- * 落统计时按路径标 endpoint（含 /tts：它由专用路由注册，不在这张通用 POST 转发表里；
+ * 落统计时按路径标 endpoint（含 /v1/tts：它由专用路由注册，不在这张通用 POST 转发表里；
  * /v1/video 是任务制端点，同样单独注册，这里只为拦截请求的统计归类）。
  */
 const ENDPOINT_LABEL_BY_PATH: Record<string, string> = {
@@ -175,7 +175,7 @@ function parseMultipart(
 }
 
 /**
- * /tts 的路由目标。llama.cpp 的 /tts 请求体里没有 model（一个实例只挂一个 TTS 模型），
+ * /v1/tts 的路由目标。llama.cpp 的 TTS 请求体里没有 model（一个实例只挂一个 TTS 模型），
  * 网关要路由，故依次取：请求体 / multipart 字段里的 model → ?model= → kind=tts 中标了 default 的模型。
  * 三者都没有时直接 400 并写清怎么改——比把一份没有 model 的请求丢给上游更有用。
  */
@@ -403,7 +403,9 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
 
   // —— /v1/models ——
-  app.get('/v1/models', { preHandler: guardApi }, async () => {
+  // 模型列表不鉴权：它是「先看有什么」的发现型接口，客户端拿 Key 之前就该能列一遍
+  // （配了 api_keys 时，其余 /v1/* 依旧要 Key，只有这一个 GET 放开）。
+  app.get('/v1/models', async () => {
     const router = deps.router();
     return {
       object: 'list',
@@ -509,7 +511,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
 
   // —— /v1/* 转发路由 ——
   for (const [path, endpoint] of Object.entries(ENDPOINT_BY_PATH)) {
-    app.post(path, { preHandler: guardApi /* /v1/* 转发 + /tts 别名：数据面 */ }, async (req, reply) => {
+    app.post(path, { preHandler: guardApi /* /v1/* 转发：数据面 */ }, async (req, reply) => {
       const keyId = (req as FastifyRequest & { keyId?: string }).keyId;
       const tsStart = nowMs();
       let peekedModel: string | undefined;
@@ -521,6 +523,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
         const pcfg = deps.config().proxy;
         const peeked = await peekRequest(req.raw, contentType, {
           maxRawBytes: pcfg.log_raw_on_error ? pcfg.raw_log_max_bytes : 0,
+          maxUploadBytes: pcfg.max_upload_bytes,
         });
         peekedModel = peeked.model;
         peekedRaw = peeked.rawHead;
@@ -557,11 +560,12 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     });
   }
 
-  // —— /tts：llama.cpp 原生语音合成 + ?input= 查询串形态 ——
-  //   POST /tts   {"input":"要念的话","voice":"…","lang":"zh","response_format":"wav",…}
-  //               （也接受 prompt/text 别名与 multipart：input + speaker_ref 文件）
-  //   GET  /tts?input=要念的话[&model=…][&voice=…][&lang=…][&response_format=…]
-  //               —— 一行 curl / 浏览器直接取回语音文件（网关把查询串拼成上面的 JSON 体下发）
+  // —— /v1/tts：llama.cpp 原生语音合成 + ?input= 查询串形态 ——
+  //   POST /v1/tts   {"input":"要念的话","voice":"…","lang":"zh","response_format":"wav",…}
+  //                  （也接受 prompt/text 别名与 multipart：input + speaker_ref 文件）
+  //   GET  /v1/tts?input=要念的话[&model=…][&voice=…][&lang=…][&response_format=…]
+  //                  —— 一行 curl / 浏览器直接取回语音文件（网关把查询串拼成上面的 JSON 体下发）
+  // 入口只有 /v1 这一个位置（服务根不再挂 /tts）；上游挂哪是另一回事，见 ttsUpstreamPath。
   // 响应是上游返回的音频字节（audio/wav 等）原样透传；GET 形态额外带 Content-Disposition 便于存盘。
   const ttsRoute = async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const keyId = (req as FastifyRequest & { keyId?: string }).keyId;
@@ -582,6 +586,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
         // multipart：model 从字段窥探，请求体（含 speaker_ref 文件）原样流给 HTTP 上游
         peeked = await peekRequest(req.raw, contentType, {
           maxRawBytes: pcfg.log_raw_on_error ? pcfg.raw_log_max_bytes : 0,
+          maxUploadBytes: pcfg.max_upload_bytes,
         });
         if (!peeked.model && q.model) peeked.model = q.model;
       } else {

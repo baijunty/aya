@@ -51,7 +51,7 @@
 
 | 接口 | 方法/路径 | 说明 | 优先级 |
 |---|---|---|---|
-| 模型列表 | `GET /v1/models` | 返回已配置且启用的模型列表 | P0 |
+| 模型列表 | `GET /v1/models` | 返回已配置且启用的模型列表（发现型接口，不校验 API Key） | P0 |
 | 聊天补全 | `POST /v1/chat/completions` | 支持非 JSON 与 **SSE 流式**（`stream: true`）两种应答 | P0 |
 | 文本补全 | `POST /v1/completions` | 兼容旧式补全接口 | P1 |
 | 向量嵌入 | `POST /v1/embeddings` | 文本向量化 | P1 |

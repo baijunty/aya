@@ -12,14 +12,21 @@ import type { PeekedRequest } from './peek.js';
  *  2. **文本字段叫 input（别名 prompt）**，音色是 `voice`（模型自带音色名）或 `speaker_ref`（上传样本）
  *     /`speaker_ref_b64`（base64 样本），另有 lang/response_format/stream 与几个采样参数。
  *
- * 另外提供 `?input=` 的查询串形态（GET /tts?input=要念的话&model=…）：网关把查询参数拼成上面的
+ * 另外提供 `?input=` 的查询串形态（GET /v1/tts?input=要念的话&model=…）：网关把查询参数拼成上面的
  * JSON 请求体再下发，浏览器 / curl 一行就能拿到语音文件。
  */
 
-/** 网关上的入口路径（两者等价：/tts 照 llama.cpp，/v1/tts 顺本网关的 /v1 习惯） */
-export const TTS_PATHS: readonly string[] = ['/tts', '/v1/tts'];
+/**
+ * 网关上的入口路径：与其余数据面接口一样收在 /v1 下，服务根不再挂 /tts。
+ * llama.cpp 客户端对接时把 base 后的路径写成 /v1/tts 即可，请求形态（无 model、input/prompt 别名、
+ * ?input= 查询串、multipart speaker_ref）完全照旧。
+ */
+export const TTS_PATHS: readonly string[] = ['/v1/tts'];
 
-/** tts 端点在上游的缺省挂载路径：llama.cpp 把它挂在服务根，不在 /v1 下 */
+/**
+ * tts 端点在上游的缺省挂载路径：入口在网关侧统一到了 /v1，上游位置不由此决定——
+ * llama.cpp 把它挂在服务根，故缺省仍是 /tts（OpenAI 形态的上游用 endpoint_paths 改写）。
+ */
 export const TTS_UPSTREAM_PATH = '/tts';
 
 /** 上游把 tts 挂在哪（backend.endpoint_paths.tts 可改写，如只有 OpenAI 形态的 /v1/audio/speech） */
@@ -127,16 +134,16 @@ function finalize(base: Record<string, unknown>, via: 'query' | 'body' | 'raw'):
   };
 }
 
-/** `GET /tts?input=…`：查询串就是全部输入，没文本直接 400（没有上游可替我们判这件事） */
+/** `GET /v1/tts?input=…`：查询串就是全部输入，没文本直接 400（没有上游可替我们判这件事） */
 export function shapeFromQuery(q: Record<string, string | undefined>): TtsShape {
   const base: Record<string, unknown> = {};
   mergeQuery(base, q);
-  if (pickTtsText(base) === undefined) throw AyaErrors.missingInput('/tts');
+  if (pickTtsText(base) === undefined) throw AyaErrors.missingInput('/v1/tts');
   return finalize(base, 'query');
 }
 
 /**
- * `POST /tts` 的 JSON 形态（也接受裸文本：整段当 input）。
+ * `/v1/tts` 的 JSON 形态（也接受裸文本：整段当 input）。
  * 文本缺失不在此报错——上游对 input 的判断（如 prompt 别名之外的用法）不该被网关抢答。
  */
 export function shapeFromJson(buf: Buffer, q: Record<string, string | undefined>): TtsShape {

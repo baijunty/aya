@@ -284,6 +284,20 @@ export async function startMockBackend(): Promise<MockBackend> {
         res.end(JSON.stringify({ created: 1, data: [{ b64_json: 'aGVsbG8=' }] }));
         return;
       }
+      if (url.pathname === '/v1/images/edits') {
+        // 改图（multipart）：回显上游实际收到的字节数 / Content-Length / model 字段，
+        // 供 e2e 断言「图片在前的字段顺序下，网关仍路由成功且 body 逐字节完整」
+        const m = /name="model"\r\n\r\n([^\r]*)/.exec(body.toString('latin1'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            received_bytes: body.length,
+            content_length: req.headers['content-length'] ?? null,
+            model_field: m ? m[1] : null,
+          }),
+        );
+        return;
+      }
       res.writeHead(404).end('{"error":"not found"}');
     });
   });

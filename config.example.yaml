@@ -5,6 +5,7 @@ server:
   listen: "127.0.0.1:8000"
   # API Key：只管数据面 /v1/*（后端 / SDK 的模型调用）。
   #   为空 = 不配 Key，/v1 直接放行（本地默认）；非空 = /v1 必须带 Bearer Key。
+  #   例外：GET /v1/models 不校验 Key（模型列表是发现型接口，带不带都 200）。
   #   登录会话不参与 /v1 鉴权——没配 Key 时程序化调用绝不会被要求「先登录」。
   api_keys: []
   static_ui: true         # 托管统计前端构建产物
@@ -133,7 +134,7 @@ backends:
     base_url: "http://192.168.1.20:5000/v1"
     auth: { header: Authorization, value: "Bearer sk-xxx" }  # 上游鉴权注入（可选）
     # endpoint_paths：网关端点 → 上游挂载路径（绝对路径，按上游**服务根**解析，不带 base_url 的路径前缀）。
-    # 网关的 /tts 是 llama.cpp 原生语音入口，缺省打到服务根 /tts；上游只有 OpenAI 形态时取消下一行注释：
+    # 网关的 /v1/tts 是 llama.cpp 原生语音入口，缺省打到上游服务根 /tts；上游只有 OpenAI 形态时取消下一行注释：
     # endpoint_paths: { tts: "/v1/audio/speech" }
 
   # 纯转发型：远程 OpenAI 兼容 API（如 http://127.0.0.1:8731/v1）。
@@ -161,8 +162,8 @@ backends:
   #   {speaker_file} = 自定义音色样本（speech 请求 voice=id/name 时注入；未传 voice 时该参数连同 flag 剔除）。
   # 产出文件按 output_content_type 作为响应体返回；stdout/stderr 归档 data/logs/<backend>.log。
   # 自定义音色：POST /v1/audio/voices 上传音频样本（multipart: name + audio_sample [+ consent]），
-  #   /v1/audio/speech 与 /tts 的 voice 传音色 id 或 name 即克隆该音色
-  #   （/tts 另支持 llama.cpp 的 speaker_ref 文件与 speaker_ref_b64，同样落盘注入 {speaker_file}）。
+  #   /v1/audio/speech 与 /v1/tts 的 voice 传音色 id 或 name 即克隆该音色
+  #   （/v1/tts 另支持 llama.cpp 的 speaker_ref 文件与 speaker_ref_b64，同样落盘注入 {speaker_file}）。
   - name: qwen3-tts-cli
     type: cli
     command: path/to/llama-tts
@@ -451,8 +452,8 @@ models:
   - name: qwen3-tts
     backend: qwen3-tts-cli
     kind: tts
-    default: true             # 该 kind 的缺省模型：请求体不带 model 的端点（llama.cpp 的 POST /tts、
-                              # GET /tts?input=…）拿它兜底；同一 kind 只允许一个，两个都标会配置报错
+    default: true             # 该 kind 的缺省模型：请求体不带 model 的端点（llama.cpp 形态的 POST /v1/tts、
+                              # GET /v1/tts?input=…）拿它兜底；同一 kind 只允许一个，两个都标会配置报错
   - name: qwen-image
     backend: qwen-image-sdcpp
     kind: image

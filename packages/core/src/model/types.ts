@@ -86,7 +86,7 @@ export interface ModelConfig {
   max_tokens?: number;
   enabled: boolean;
   /**
-   * 该 kind 的缺省模型：llama.cpp 的 `POST /tts` 这类「请求体里没有 model」的端点靠它路由
+   * 该 kind 的缺省模型：`POST /v1/tts` 这类「请求体里没有 model」的端点靠它路由
    * （上游只挂一个模型，网关得自己决定给谁）。同一 kind 只允许一个，配置校验把关。
    */
   default?: boolean;

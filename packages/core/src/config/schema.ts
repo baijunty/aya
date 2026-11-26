@@ -140,7 +140,7 @@ export const modelSchema = z.object({
   context_length: z.number().int().positive().optional(),
   max_tokens: z.number().int().positive().optional(),
   enabled: boolDefault(true),
-  /** 该 kind 的缺省模型（不带 model 的端点如 /tts 靠它路由）；同 kind 多个 → 配置报错 */
+  /** 该 kind 的缺省模型（不带 model 的端点如 /v1/tts 靠它路由）；同 kind 多个 → 配置报错 */
   default: boolDefault(false),
 });
 
@@ -251,7 +251,7 @@ export const appConfigSchema = z
       }
       names.add(b.name);
     }
-    // 每个 kind 最多一个 default：不带 model 的端点（llama.cpp 的 /tts）靠它定位，多义不如报错
+    // 每个 kind 最多一个 default：不带 model 的端点（/v1/tts）靠它定位，多义不如报错
     const defaultByKind = new Map<string, string>();
     for (const m of cfg.models) {
       if (!m.default) continue;

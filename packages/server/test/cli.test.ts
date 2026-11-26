@@ -470,7 +470,7 @@ models:
   }, 30000);
 });
 
-describe('llama.cpp native /tts (cli backend)', () => {
+describe('llama.cpp native TTS (cli backend, /v1/tts)', () => {
   // 带 {speaker_file} 注入位的一次性命令：mock 把音色文件内容拼进产物，便于断言注入是否生效
   const ttsCli = (modelExtra: string) => `
 backends:
@@ -485,14 +485,14 @@ models:
 - { name: ctts, backend: clitts, kind: tts${modelExtra} }
 `;
   const tts = (base: string, body: unknown) =>
-    fetch(`${base}/tts`, {
+    fetch(`${base}/v1/tts`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
   const text = async (res: Response) => Buffer.from(await res.arrayBuffer()).toString();
 
-  it('POST /tts：prompt 别名、speaker_ref_b64 落盘、模型自带音色名不报 404', async () => {
+  it('POST /v1/tts：prompt 别名、speaker_ref_b64 落盘、模型自带音色名不报 404', async () => {
     const { aya, base } = await boot(head(18821) + ttsCli(', default: true'));
 
     // 不带 model → kind=tts 的 default 模型兜底；prompt 别名归一为文本
@@ -504,16 +504,16 @@ models:
     const cloned = await tts(base, { input: '克隆', speaker_ref_b64: Buffer.from('spk-B').toString('base64') });
     expect(await text(cloned)).toBe('RIFF-mock-audio:克隆|spk:spk-B');
 
-    // /tts 语义下 voice 是模型自带音色名：音色库里查不到也不该 404（一次性命令没有注入位）
+    // /v1/tts 语义下 voice 是模型自带音色名：音色库里查不到也不该 404（一次性命令没有注入位）
     const nativeVoice = await tts(base, { input: '自带音色', voice: 'serena' });
     expect(nativeVoice.status).toBe(200);
     expect(await text(nativeVoice)).toBe('RIFF-mock-audio:自带音色');
     await aya.shutdown();
   }, 30000);
 
-  it('GET /tts?input= 落成语音文件；无 model 且无 default → 400 missing_model', async () => {
+  it('GET /v1/tts?input= 落成语音文件；无 model 且无 default → 400 missing_model', async () => {
     const { aya, base } = await boot(head(18822) + ttsCli(''));
-    const res = await fetch(`${base}/tts?input=${encodeURIComponent('一句话')}&model=ctts`);
+    const res = await fetch(`${base}/v1/tts?input=${encodeURIComponent('一句话')}&model=ctts`);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('audio/wav');
     expect(res.headers.get('content-disposition') ?? '').toMatch(/attachment; filename="tts-req_\w+\.wav"/);
@@ -525,7 +525,7 @@ models:
     await aya.shutdown();
   }, 30000);
 
-  it('GET /tts?input=&voice=：查询串指定克隆音色（音色库 id 或 name）', async () => {
+  it('GET /v1/tts?input=&voice=：查询串指定克隆音色（音色库 id 或 name）', async () => {
     const { aya, base } = await boot(head(18824) + ttsCli(', default: true'));
     const fd = new FormData();
     fd.append('name', 'myvoice');
@@ -536,24 +536,24 @@ models:
     const { id } = await up.json();
 
     // 音色 id
-    const byId = await fetch(`${base}/tts?input=${encodeURIComponent('用我的声音念')}&voice=${id}`);
+    const byId = await fetch(`${base}/v1/tts?input=${encodeURIComponent('用我的声音念')}&voice=${id}`);
     expect(byId.status).toBe(200);
     expect(await text(byId)).toBe('RIFF-mock-audio:用我的声音念|spk:spk-A');
 
     // 音色 name（大小写不敏感），且不带 model（走 default 模型）
-    const byName = await fetch(`${base}/tts?input=${encodeURIComponent('按名字')}&voice=MyVoice`);
+    const byName = await fetch(`${base}/v1/tts?input=${encodeURIComponent('按名字')}&voice=MyVoice`);
     expect(byName.status).toBe(200);
     expect(byName.headers.get('x-aya-model')).toBe('ctts'); // 没带 model：default 兜底，响应里看得见
     expect(await text(byName)).toBe('RIFF-mock-audio:按名字|spk:spk-A');
     await aya.shutdown();
   }, 30000);
 
-  it('multipart /tts（input 字段 + speaker_ref 文件）→ 一次性命令', async () => {
+  it('multipart /v1/tts（input 字段 + speaker_ref 文件）→ 一次性命令', async () => {
     const { aya, base } = await boot(head(18823) + ttsCli(', default: true'));
     const fd = new FormData();
     fd.append('input', '多部分');
     fd.append('speaker_ref', new Blob(['spk-C'], { type: 'audio/wav' }), 'spk.wav');
-    const res = await fetch(`${base}/tts`, { method: 'POST', body: fd });
+    const res = await fetch(`${base}/v1/tts`, { method: 'POST', body: fd });
     expect(res.status).toBe(200);
     expect(await text(res)).toBe('RIFF-mock-audio:多部分|spk:spk-C');
     await aya.shutdown();
