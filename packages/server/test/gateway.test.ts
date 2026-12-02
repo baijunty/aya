@@ -383,6 +383,36 @@ describe('Aya gateway (remote mock backend)', () => {
     expect(j.error.code).toBe('endpoint_kind_mismatch');
   });
 
+  it('正常返回的 chat 请求也记录请求体前缀（req_content，≤200 字符）', async () => {
+    const long = '上海明天的天气怎么样'.repeat(30); // 450 字，必须截到 200
+    const res = await post('/v1/chat/completions', {
+      model: 'mock-chat',
+      messages: [{ role: 'user', content: long }],
+    });
+    expect(res.status).toBe(200);
+    await res.json();
+    const id = res.headers.get('x-aya-request-id')!;
+    await new Promise((r) => setTimeout(r, 600));
+    const d = await (await fetch(`${base}/api/v1/stats/requests/${id}`)).json();
+    expect(d.ok).toBe(true);
+    // 成功请求不记原始报文，只有 chat 前缀
+    expect(d.req_raw ?? null).toBeNull();
+    const head = String(d.req_content);
+    expect(Array.from(head).length).toBeLessThanOrEqual(200);
+    expect(head.startsWith('{"model":"mock-chat"')).toBe(true);
+    expect(head).toContain('上海明天的天气怎么样');
+  });
+
+  it('非 chat 端点不记 req_content', async () => {
+    const res = await post('/v1/embeddings', { model: 'mock-embed', input: 'hello-content-head' });
+    expect(res.status).toBe(200);
+    await res.json();
+    const id = res.headers.get('x-aya-request-id')!;
+    await new Promise((r) => setTimeout(r, 600));
+    const d = await (await fetch(`${base}/api/v1/stats/requests/${id}`)).json();
+    expect(d.req_content ?? null).toBeNull();
+  });
+
   it('失败请求记录原始请求/响应（req_raw / resp_raw / error 提取上游信息）', async () => {
     const res = await post('/v1/chat/completions', {
       model: 'mock-fail',
@@ -411,6 +441,36 @@ describe('Aya gateway (remote mock backend)', () => {
     expect(row).toBeTruthy();
     const detail = await (await fetch(`${base}/api/v1/stats/requests/${row.request_id}`)).json();
     expect(detail.req_raw).toContain('no-model-here');
+  });
+
+  it('详情记录请求路径 api_path：同 endpoint 的不同路径分得清', async () => {
+    // embedding 走 forward 主链路；GET /v1/tts?… 顺带验证查询串不进路径
+    const emb = await post('/v1/embeddings', { model: 'mock-embed', input: 'api-path-check' });
+    expect(emb.status).toBe(200);
+    await emb.json();
+    const tts = await fetch(`${base}/v1/tts?${new URLSearchParams({ input: '路径不带query', model: 'mock-tts' })}`);
+    expect(tts.status).toBe(200);
+    await tts.text();
+    // 进不到 forward 的拦截请求（缺 model）同样记路径
+    const rej = await post('/v1/chat/completions', { messages: [{ role: 'user', content: 'api-path-rejected' }] });
+    expect(rej.status).toBe(400);
+    await new Promise((r) => setTimeout(r, 600));
+
+    const d = await (await fetch(`${base}/api/v1/stats/requests/${emb.headers.get('x-aya-request-id')}`)).json();
+    expect(d.endpoint).toBe('embedding');
+    expect(d.api_path).toBe('/v1/embeddings');
+    // 列表也带路径：看板不用点进详情就能看到这条请求走的哪条 API
+    const byPath = await (await fetch(`${base}/api/v1/stats/requests?model=mock-embed`)).json();
+    expect(byPath.items[0].api_path).toBe('/v1/embeddings');
+    const t = await (await fetch(`${base}/api/v1/stats/requests/${tts.headers.get('x-aya-request-id')}`)).json();
+    expect(t.endpoint).toBe('tts');
+    expect(t.api_path).toBe('/v1/tts');
+
+    const list = await (await fetch(`${base}/api/v1/stats/requests?status=fail`)).json();
+    const row = list.items.find((i: { error: string }) => i.error === 'missing_model');
+    expect(row).toBeTruthy();
+    const r = await (await fetch(`${base}/api/v1/stats/requests/${row.request_id}`)).json();
+    expect(r.api_path).toBe('/v1/chat/completions');
   });
 
   it('统计 API：summary 有数据（含 cached_tokens）', async () => {

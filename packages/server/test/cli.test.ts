@@ -371,9 +371,18 @@ backends:
     args: ["{mockSdScript}", "--sigmas", "qwen-image-2.1-turbo", "--steps", "8", "--cfg-scale", "1.0", "-r", "{ref_image}", "-p", "{prompt}", "-o", "{output_pattern}"]
     cli_timeout: 30s
     max_concurrency: 1
+  # sdlora：一个后端两用——参考图走 -r，编辑时 {edit_prefix} 注入 LoRA 标签，文生图时不加
+  - name: sdlora
+    type: cli
+    command: node
+    args: ["{mockSdScript}", "-r", "{ref_image}", "-p", "{edit_prefix}{prompt}", "-o", "{output_pattern}"]
+    edit_prefix: "<lora:test-lora:1.0>"
+    cli_timeout: 30s
+    max_concurrency: 1
 models:
   - { name: sdedit, backend: sdedit, kind: image }
   - { name: sdturbo, backend: sdturbo, kind: image }
+  - { name: sdlora, backend: sdlora, kind: image }
 `;
 
   async function editMultipart(base: string, form: FormData) {
@@ -450,6 +459,34 @@ models:
     const img = Buffer.from((await res.json()).data[0].b64_json, 'base64').toString();
     expect(img).toContain('sigmas=qwen-image-2.1-turbo');
     expect(img).toContain('cfg=1.0');
+    await aya.shutdown();
+  }, 30000);
+
+  it('edit_prefix：同一后端，带参考图注入前缀、纯文生图不加（如 sd.cpp 的 <lora:…> 标签）', async () => {
+    const { aya, base } = await boot(head(18817) + editBackends);
+
+    // 编辑：-r 注入 + prompt 前缀
+    const fd = new FormData();
+    fd.append('model', 'sdlora');
+    fd.append('prompt', 'change the text');
+    fd.append('image', new Blob(['REF-LORA'], { type: 'image/png' }), 'in.png');
+    const res = await editMultipart(base, fd);
+    expect(res.status).toBe(200);
+    const img = Buffer.from((await res.json()).data[0].b64_json, 'base64').toString();
+    expect(img).toContain('PNGFAKE:<lora:test-lora:1.0>change the text');
+    expect(img).toContain('refs=1[REF-LORA]');
+
+    // 文生图：前缀不注入，prompt 原样
+    const gen = await fetch(`${base}/v1/images/generations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'sdlora', prompt: 'plain cat' }),
+    });
+    expect(gen.status).toBe(200);
+    const img2 = Buffer.from((await gen.json()).data[0].b64_json, 'base64').toString();
+    expect(img2).toContain('PNGFAKE:plain cat');
+    expect(img2).not.toContain('<lora:');
+    expect(img2).not.toContain('refs=');
     await aya.shutdown();
   }, 30000);
 

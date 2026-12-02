@@ -38,6 +38,11 @@ export interface BackendConfig {
   fail_on_output?: string[];
   /** cli 型：产出音频的 Content-Type（默认 audio/wav） */
   output_content_type?: string;
+  /**
+   * cli 型：`{edit_prefix}` 占位符的取值——请求带参考图（编辑）时注入 prompt 的前缀
+   * （如 sd.cpp 的 `<lora:…>` 标签）；无参考图（纯文生图）时占位符替换为空串。见 cli-runner。
+   */
+  edit_prefix?: string;
   /** 供命令行模板插值使用的自定义参数（{model_path} 等） */
   [extra: string]: unknown;
   health_check?: HealthCheckConfig;
@@ -215,6 +220,13 @@ export interface RequestLog {
   client_addr: string;
   key_id?: string;
   endpoint: string;
+  /**
+   * 客户端实际打进来的路径（不含查询串），如 `/v1/chat/completions`。
+   * `endpoint` 是多对一的归类（image 同时挂 generations/edits、asr 挂 transcriptions/translations、
+   * tts 挂 /v1/audio/speech 与 /v1/tts），排障要看的「这条请求走的哪条 API」只有路径本身说得清。
+   * 后台补记的记录（视频生成 `video_generate`）没有 HTTP 入口，留空。
+   */
+  api_path?: string;
   model: string;
   backend: string;
   is_stream: boolean;
@@ -233,6 +245,11 @@ export interface RequestLog {
   resp_bytes: number;
   /** 参数摘要，不含正文 */
   req_summary?: Record<string, unknown>;
+  /**
+   * 请求体前缀（chat 端点固定记前 200 字符，成功请求也有）。
+   * 独立于 `req_raw`：不受 `log_raw_on_error` 开关与长度影响，用于「这条请求到底问了什么」的日常回查。
+   */
+  req_content?: string;
   /** 失败时记录的请求体头部原文（log_raw_on_error 开启时） */
   req_raw?: string;
   /** 失败时记录的上游响应头部原文（log_raw_on_error 开启时） */

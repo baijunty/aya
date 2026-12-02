@@ -52,6 +52,8 @@ export interface CliRunOptions {
  *   {speaker_file}   参考音色：voice 命中的音色库文件，或请求上传的 speaker_ref/speaker_ref_b64；
  *                    两者都没有时连同前面的 flag 参数一并剔除
  *   {ref_image}      图片编辑参考图（可多张：为每张复制其前面的 flag，如 -r a.png -r b.png；无参考图时连同 flag 剔除）
+ *   {edit_prefix}    编辑前缀（cfg.edit_prefix，如 sd.cpp 的 <lora:…> 标签）：请求带参考图时展开为该前缀，
+ *                    无参考图（纯文生图）时替换为空串——同一后端文生图/编辑两用，互不污染
  *   {extra_args}     opts.extraArgs 逐元素展开（空时原位删除；用于条件参数块）
  *   {prompt}/{width}/{height}/{seed}/{batch_count}/...  由 opts.vars 注入
  *   其余 {xxx}       走 BackendConfig 字段插值（同 process 型）
@@ -83,12 +85,18 @@ export async function runCli(
       refFiles.push(name);
     });
     const patternPath = opts.outputPattern ? path.join(dir, opts.outputPattern) : undefined;
-    let raw = interpolateArgs(cfg).map((a) =>
+    // {edit_prefix} 是运行时条件占位符（见下），与 BackendConfig 通用字段插值同名：
+    // 先把该字段从插值配置里摘掉，避免 interpolateArgs 无条件展开成固定前缀
+    const editPrefix = refFiles.length ? String(cfg.edit_prefix ?? '') : '';
+    const argsCfg = { ...cfg, edit_prefix: undefined };
+    let raw = interpolateArgs(argsCfg).map((a) =>
       a
         .replace('{input_file}', inputPath)
         .replace('{output_file}', outputPath)
         .replace('{output_pattern}', patternPath ?? ''),
     );
+    // 先展开 {edit_prefix}（再走 vars），这样用户 prompt 里偶然出现的该字样不会被误替换
+    raw = raw.map((a) => a.replaceAll('{edit_prefix}', editPrefix));
     if (opts.vars) {
       for (const [k, v] of Object.entries(opts.vars)) {
         raw = raw.map((a) => a.replaceAll(`{${k}}`, v));

@@ -49,6 +49,17 @@ export interface ForwardContext {
   ttsNative?: boolean;
 }
 
+/**
+ * 落统计用的请求路径：`req.url` 去掉查询串。
+ * endpoint 是多对一的归类（image 同时挂 generations/edits、asr 挂 transcriptions/translations、
+ * tts 挂 /v1/audio/speech 与 /v1/tts），排障要确认「这条请求走的哪条 API」只有路径本身说得清。
+ */
+export function requestPath(req: FastifyRequest): string {
+  const url = req.url ?? '';
+  const q = url.indexOf('?');
+  return q === -1 ? url : url.slice(0, q);
+}
+
 // content-length 在转发时按客户端声明重新显式带上（见 forward 内的说明），
 // 这里先摘掉再由业务代码决定是否回填
 const HOP_BY_HOP = new Set([
@@ -121,6 +132,7 @@ export async function forward(
       client_addr: clientAddr,
       key_id: ctx.keyId,
       endpoint,
+      api_path: requestPath(req),
       model: model.name,
       backend: backend.name,
       is_stream: isStream,
@@ -138,6 +150,8 @@ export async function forward(
       req_bytes: reqBytes,
       resp_bytes: respBytes,
       req_summary: reqSummary,
+      // chat 请求体前缀（≤200 字符）：与失败无关，正常返回也记，看板详情直接可见「问了什么」
+      req_content: peeked.contentHead,
       req_raw: failed && reqRaw ? reqRaw.slice(0, rawCfg || undefined) : undefined,
       resp_raw: failed && respRaw ? respRaw : undefined,
       timeline: {
@@ -469,6 +483,7 @@ export async function forwardCli(
       client_addr: clientAddr,
       key_id: ctx.keyId,
       endpoint: ctx.endpoint,
+      api_path: requestPath(req),
       model: model.name,
       backend: backend.name,
       is_stream: false,

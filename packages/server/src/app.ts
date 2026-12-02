@@ -113,7 +113,7 @@ export function createApp(configPath: string): AyaApp {
     unloadModel: (n, f) => loadOps.unload(n, f),
     reloadConfig: async () => {
       try {
-        const next = loadConfigFile(configPath);
+        const next = loadCheckedConfig();
         applyConfig(next);
         return { status: 200, body: { status: 'reloaded', backends: next.backends.length, models: next.models.length } };
       } catch (e) {
@@ -147,14 +147,32 @@ export function createApp(configPath: string): AyaApp {
     logger.info({ backends: next.backends.length, models: next.models.length }, 'config reloaded');
   }
 
-  // 配置热加载监听
+  /**
+   * 热加载专用的加载 + 完整性校验：空文件 / 写一半被读到的配置会被 YAML 解析成
+   * 「0 后端 0 模型」的空配置，直接 applyConfig 会让网关当场丢掉全部路由、drain 掉所有
+   * 后端（编辑器保存/脚本重写配置时的经典竞态）。这里拒绝该类配置，保留上一份。
+   */
+  function loadCheckedConfig(): AppConfig {
+    const next = loadConfigFile(configPath);
+    if (next.models.length === 0) {
+      throw new Error(
+        'config has no models (file empty or truncated while being written?); keeping previous config',
+      );
+    }
+    return next;
+  }
+
+  // 配置热加载监听（awaitWriteFinish：等写入落定再 reload，避免读到写了一半的文件）
   let watcher: ReturnType<typeof watch> | undefined;
   function startWatcher(): void {
-    watcher = watch(configPath, { ignoreInitial: true });
+    watcher = watch(configPath, {
+      ignoreInitial: true,
+      awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },
+    });
     watcher.on('change', () => {
       logger.info('config file changed, reloading');
       try {
-        applyConfig(loadConfigFile(configPath));
+        applyConfig(loadCheckedConfig());
       } catch (e) {
         logger.error({ err: e }, 'config reload failed, keeping previous config');
       }

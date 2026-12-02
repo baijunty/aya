@@ -234,7 +234,7 @@ export function queryRequests(store: StatsStore, f: RequestListFilter): { total:
   const offset = (f.page - 1) * f.page_size;
   const items = db
     .prepare(
-      `SELECT request_id, ts_start, ts_end, model, endpoint, backend, key_id, is_stream,
+      `SELECT request_id, ts_start, ts_end, model, endpoint, api_path, backend, key_id, is_stream,
         status_code, ok, error, latency_ms, ttft_ms, prompt_tokens, completion_tokens,
         total_tokens, cached_tokens, COALESCE(json_extract(timeline,'$.queue'),0) AS queue_ms,
         json_extract(timeline,'$.ttft_source') AS ttft_src

@@ -466,7 +466,7 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 { "total": 1234, "page": 1, "page_size": 50,
   "items": [
     { "request_id": "req_ab12...", "ts_start": 1729600000123, "model": "qwen2.5-7b-instruct",
-      "endpoint": "chat", "backend": "qwen-vllm", "is_stream": true,
+      "endpoint": "chat", "api_path": "/v1/chat/completions", "backend": "qwen-vllm", "is_stream": true,
       "status_code": 200, "ok": true, "latency_ms": 730, "ttft_ms": 150,
       "total_tokens": 512, "cached_tokens": 128 }
   ] }
@@ -481,17 +481,20 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 {
   "request_id": "req_ab12...", "ts_start": 1729600000123, "ts_end": 1729600000853,
   "client_addr": "127.0.0.1", "key_id": "k1",
-  "endpoint": "chat", "model": "qwen2.5-7b-instruct", "backend": "qwen-vllm",
+  "endpoint": "chat", "api_path": "/v1/chat/completions", "model": "qwen2.5-7b-instruct", "backend": "qwen-vllm",
   "is_stream": true, "status_code": 200, "ok": true, "error": null,
   "latency_ms": 730, "backend_ms": 700, "ttft_ms": 150,
   "prompt_tokens": 400, "completion_tokens": 112, "total_tokens": 512,
   "cached_tokens": 128, "tokens_estimated": false,
   "req_bytes": 812, "resp_bytes": 4096,
   "req_summary": { "max_tokens": 512, "temperature": 0.7 },
+  "req_content": "{\"model\":\"qwen2.5-7b-instruct\",\"messages\":[{\"role\":\"user\",\"content\":\"介绍一下上海",
   "timeline_ms": { "queue": 0, "backend_start": 0, "backend_ttfb": 140, "total": 730 }
 }
 ```
 `timeline_ms` 供前端画「到达→排队→后端启动→首包→完成」时间线。
+`api_path` 是客户端实际打进来的路径（不含查询串）。`endpoint` 是多对一的归类——image 同时挂 `/v1/images/generations` 与 `/v1/images/edits`、asr 挂 `/v1/audio/transcriptions` 与 `/v1/audio/translations`、tts 挂 `/v1/audio/speech` 与 `/v1/tts`——「这条请求走的哪条 API」只有路径本身说得清，看板列表的「路径」列与详情标题下都直接显示。后台补记的记录（视频生成 `video_generate`）没有 HTTP 入口，为 `null`；`api_path` 落库之前的历史行同样为 `null`，前端按端点推断一个代表值并标「推断」。
+`req_content` 是 chat 请求体前 200 字符（**正常返回也记**，与 `proxy.log_raw_on_error` 无关）；失败请求另有 `req_raw`/`resp_raw`（请求体/上游错误响应头部），其余端点成功请求两者皆空。
 
 ### B5a. 清理过期请求明细
 
@@ -532,7 +535,7 @@ llama.cpp **TypeSafe-compatible System One API** 透传（非流式）：对 `st
 |---|---|
 | 总览 Overview | B2 summary（今日/7d/30d 切换） |
 | 趋势 Trends | B3 series（请求量、延迟、token、模型占比；pp/tg 速度趋势 + 模型过滤） |
-| 请求明细 Requests | B4 requests（过滤分页）→ 点击行 B5 详情下钻；B5a purge 按时间段清理过期数据（dry_run 预览条数 + 确认框） |
+| 请求明细 Requests | B4 requests（过滤分页，含「路径」列）→ 点击行 B5 详情下钻（标题下显示请求 API 路径 `api_path`，可复制）；B5a purge 按时间段清理过期数据（dry_run 预览条数 + 确认框） |
 | 后端状态 Backends | B1 backends（状态/闲置倒计时）+ B1a load/unload 按钮 + GET resources 内存面板 + B6 累计 + 手动 start/stop/restart |
 
 自动刷新：顶栏统一节拍 5s/10s/30s/60s/关（默认 10s，localStorage 记忆），总览/趋势/请求明细/后端状态跟随同一节拍；标签页切后台自动暂停、回到前台立即补一次。面板右上角显示「刷新中 / 更新于」，后端状态的闲置倒计时与运行时长在两次轮询之间按秒本地插值。时间范围为全局状态，切页保持，并随刷新节拍一起滑动。

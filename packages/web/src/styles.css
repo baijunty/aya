@@ -94,6 +94,13 @@ tr.clickable:hover { background: var(--panel2); cursor: pointer; }
 }
 .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; max-width: 720px; width: 92%; max-height: 84vh; overflow: auto; }
 .modal h3 { margin-top: 0; }
+/* 详情弹窗标题下的请求路径：一眼看到这条请求走的哪条 API，可复制 */
+.api-path { display: flex; align-items: center; gap: 8px; margin: -2px 0 10px; flex-wrap: wrap; }
+.api-path code {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 3px 8px; font-size: 12.5px; word-break: break-all;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
 .kv { display: grid; grid-template-columns: 160px 1fr; gap: 4px 12px; font-size: 13px; }
 .kv .k { color: var(--muted); }
 

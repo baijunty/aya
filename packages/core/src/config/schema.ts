@@ -57,6 +57,9 @@ export const backendSchema = z
     cli_timeout_ms: z.number().int().optional(),
     /** 命中即视为后端降级（如 ROCm 初始化失败退回 CPU）的 stdout/stderr 子串，见 cli-runner */
     fail_on_output: z.array(z.string().min(1)).optional(),
+    /** cli 型：{edit_prefix} 占位符的取值——请求带参考图（编辑）时注入 prompt 的前缀
+     *（如 sd.cpp 的 <lora:…> 标签）；无参考图（纯文生图）时占位符替换为空串 */
+    edit_prefix: z.string().optional(),
     output_content_type: z.string().optional(),
     health_check: healthCheckSchema.optional(),
     start_timeout: durationMs.optional(),

@@ -93,6 +93,8 @@ export interface RequestRow {
   ts_end: number;
   model: string;
   endpoint: string;
+  /** 客户端实际打进来的路径（不含查询串）；api_path 落库之前的历史行为 null */
+  api_path: string | null;
   backend: string;
   is_stream: boolean;
   status_code: number;

@@ -174,6 +174,7 @@ interface RequestLog {
   request_id: string; ts_start: number; ts_end: number;
   client_addr: string; key_id?: string;
   endpoint: string; model: string; backend: string;
+  api_path?: string;                       // 客户端打进来的路径（不含查询串）；后台补记的记录没有
   is_stream: boolean;
   status_code: number; ok: boolean; error?: string;
   latency_ms: number; backend_ms: number; ttft_ms?: number;
@@ -181,6 +182,7 @@ interface RequestLog {
   tokens_estimated: boolean;
   req_bytes: number; resp_bytes: number;
   req_summary?: Record<string, unknown>;   // 参数摘要，不含正文
+  req_content?: string;                    // chat 恒记的请求体前缀（≤200 字符），成功请求也有
 }
 ```
 
@@ -430,10 +432,12 @@ RequestLog ──▶ 内存有界队列(如 10k) ──▶ 后台批量事务写
 CREATE TABLE request_logs(
   id INTEGER PRIMARY KEY, request_id TEXT UNIQUE, ts_start INT, ts_end INT,
   client_addr TEXT, key_id TEXT, endpoint TEXT, model TEXT, backend TEXT,
+  api_path TEXT,                           -- 客户端打进来的路径（不含查询串）；endpoint 多对一，排障要看实际路径；老库 ALTER 补列
   is_stream INT, status_code INT, ok INT, error TEXT,
   latency_ms INT, backend_ms INT, ttft_ms INT,
   prompt_tokens INT, completion_tokens INT, total_tokens INT, cached_tokens INT,
-  tokens_estimated INT, req_bytes INT, resp_bytes INT, req_summary TEXT
+  tokens_estimated INT, req_bytes INT, resp_bytes INT, req_summary TEXT,
+  req_content TEXT                         -- chat 请求体前缀（≤200 字符），成功请求也记；老库 ALTER 补列
 );
 CREATE INDEX idx_rl_ts ON request_logs(ts_start);
 CREATE INDEX idx_rl_model_ts ON request_logs(model, ts_start);
@@ -487,7 +491,7 @@ MVP 直接在 `request_logs` 上按时间范围 + 粒度实时聚合（SQLite �
 
 - `server.api_keys` 为空 → 不鉴权（本地默认）；非空 → 校验 `Authorization: Bearer`，命中即记 `key_id`（key 的短哈希，不落明文）。
 - 管理台与 `/api/v1/*`：启用鉴权时同样要求合法 Key（需求开放问题 6 默认）。
-- 隐私：`req_summary` 只存参数摘要（`max_tokens`/`temperature`/图片尺寸/音频时长等），**不存** messages 正文、图片数据、音频数据。失败请求例外：`proxy.log_raw_on_error`（默认开）会把请求体与上游错误响应的**头部**（`raw_log_max_bytes`，默认 8KB 截断）记入 `req_raw`/`resp_raw` 供排障，可在配置关闭。
+- 隐私：`req_summary` 只存参数摘要（`max_tokens`/`temperature`/图片尺寸/音频时长等），**不存** messages 正文、图片数据、音频数据。两个例外：chat 请求恒记请求体**前 200 字符**（`req_content`，与 `log_raw_on_error` 无关，正常返回也记，看板详情直接可见「这条请求问了什么」）；失败请求在 `proxy.log_raw_on_error`（默认开）下把请求体与上游错误响应的**头部**（`raw_log_max_bytes`，默认 8KB 截断）记入 `req_raw`/`resp_raw` 供排障，可在配置关闭。
 - 默认 `listen` 建议 `127.0.0.1`；对外暴露由用户显式改配置或走反代。
 
 ---

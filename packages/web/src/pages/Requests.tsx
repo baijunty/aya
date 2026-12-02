@@ -14,6 +14,34 @@ const TIMELINE_LABELS: Array<[string, string]> = [
   ['total', '总时长'],
 ];
 
+/**
+ * endpoint → 路径。api_path 落库之前的历史行没存路径，只能回推，分两种把握：
+ * 一名一路的（chat/completion/embedding/systemone/video）照实显示；
+ * 一名多路的（image: generations|edits、asr: transcriptions|translations、tts: /v1/audio/speech|/v1/tts）
+ * 列表留空，详情给个代表值并标「推断」。
+ */
+const PATH_BY_ENDPOINT: Record<string, { path: string; certain: boolean }> = {
+  chat: { path: '/v1/chat/completions', certain: true },
+  completion: { path: '/v1/completions', certain: true },
+  embedding: { path: '/v1/embeddings', certain: true },
+  systemone: { path: '/v1/systemone', certain: true },
+  video: { path: '/v1/video', certain: true },
+  image: { path: '/v1/images/generations', certain: false },
+  asr: { path: '/v1/audio/transcriptions', certain: false },
+  tts: { path: '/v1/audio/speech', certain: false },
+};
+
+/**
+ * 这条记录的路径：存了 api_path 就用实测值；历史行按端点回推（certain 的才给），
+ * 未归类到端点的路由（/api/v1/* 这类）endpoint 存的就是路径本身，去掉查询串即可用。
+ */
+function resolvePath(endpoint: string, apiPath: string): { path: string; inferred: boolean } {
+  if (apiPath) return { path: apiPath, inferred: false };
+  if (endpoint.startsWith('/')) return { path: endpoint.split('?')[0], inferred: true };
+  const e = PATH_BY_ENDPOINT[endpoint];
+  return e?.certain ? { path: e.path, inferred: true } : { path: '', inferred: false };
+}
+
 /** 详情弹窗里字段值的可读化：时间戳转时刻、*_ms 转时长、*_tokens 转 k/M */
 function fmtDetailValue(key: string, v: unknown): string {
   if (v == null || v === '') return '—';
@@ -73,6 +101,12 @@ function DetailModal({ id, onClose }: { id: string; onClose: () => void }) {
   const stream = Math.max(0, total - queue - ttfb);
   const reqRaw = typeof data.req_raw === 'string' ? (data.req_raw as string) : '';
   const respRaw = typeof data.resp_raw === 'string' ? (data.resp_raw as string) : '';
+  // chat 端点恒记的请求体前缀（成功请求也有）。失败时 req_raw 是它的超集，就不重复展示两块了
+  const reqContent = typeof data.req_content === 'string' ? (data.req_content as string) : '';
+  // 请求路径：新记录存了 api_path 就用实测值；老记录按端点回推一个代表值并标「推断」
+  const apiPath = typeof data.api_path === 'string' && data.api_path ? data.api_path : '';
+  const endpointKey = String(data.endpoint ?? '');
+  const shownPath = resolvePath(endpointKey, apiPath).path || PATH_BY_ENDPOINT[endpointKey]?.path || '';
   // 时间轴各段的可读说明：原来只有裸 ms 的 title，悬停才看得到，现在直接列出来
   const tlParts = tl
     ? TIMELINE_LABELS.filter(([k]) => typeof tl[k] === 'number').map(([k, label]) => `${label} ${fmtDuration(tl[k] as number)}`)
@@ -82,6 +116,23 @@ function DetailModal({ id, onClose }: { id: string; onClose: () => void }) {
     <div className="modal-mask" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <h3>请求详情 {id}</h3>
+        {shownPath && (
+          <div
+            className="api-path"
+            title={apiPath ? '客户端请求的 API 路径' : '该记录未存请求路径（早于 api_path 落库），按端点推断'}
+          >
+            <code>{shownPath}</code>
+            {!apiPath && <span className="tag stopped">推断</span>}
+            <button
+              className="btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(shownPath);
+              }}
+            >
+              复制
+            </button>
+          </div>
+        )}
         {tl && (
           <>
             <div className="timeline" title={tlParts.join(' / ')}>
@@ -98,7 +149,7 @@ function DetailModal({ id, onClose }: { id: string; onClose: () => void }) {
         <table>
           <tbody>
             {Object.entries(data)
-              .filter(([k]) => k !== 'timeline_ms' && k !== 'req_raw' && k !== 'resp_raw')
+              .filter(([k]) => k !== 'timeline_ms' && k !== 'req_raw' && k !== 'resp_raw' && k !== 'req_content' && k !== 'api_path')
               .map(([k, v]) => (
                 <tr key={k}>
                   <td className="muted" style={{ width: 180 }}>{k}</td>
@@ -110,10 +161,11 @@ function DetailModal({ id, onClose }: { id: string; onClose: () => void }) {
           </tbody>
         </table>
         <RawBlock title="原始请求（请求体头部）" text={reqRaw} />
+        <RawBlock title="请求内容（前缀，最多 200 字符）" text={reqRaw ? '' : reqContent} />
         <RawBlock title="上游错误响应（响应体头部）" text={respRaw} />
-        {!reqRaw && !respRaw && (
+        {!reqRaw && !respRaw && !reqContent && (
           <p className="muted" style={{ marginTop: 12 }}>
-            未记录原始报文：仅失败请求记录请求体/上游错误响应头部（proxy.log_raw_on_error 可关闭，raw_log_max_bytes 控制长度）。
+            未记录原始报文：chat 请求恒记录请求体前 200 字符；其余端点仅失败请求记录请求体/上游错误响应头部（proxy.log_raw_on_error 可关闭，raw_log_max_bytes 控制长度）。
           </p>
         )}
         <div style={{ marginTop: 12 }}>
@@ -248,17 +300,22 @@ export function Requests() {
       <table>
         <thead>
           <tr>
-            <th>时间</th><th>模型</th><th>端点</th><th>后端</th><th>流式</th>
+            <th>时间</th><th>模型</th><th>端点</th><th title="客户端实际打进来的路径（不含查询串）">路径</th><th>后端</th><th>流式</th>
             <th>状态</th><th>延迟</th><th>TTFT</th><th>pp</th><th>tg</th>
             <th title="生成 token 数（completion）">生成</th><th>tokens</th><th>cached</th>
           </tr>
         </thead>
         <tbody>
-          {(data?.items ?? []).map((r: RequestRow) => (
+          {(data?.items ?? []).map((r: RequestRow) => {
+            const p = resolvePath(r.endpoint, r.api_path ?? '');
+            return (
             <tr key={r.request_id} className="clickable" onClick={() => setDetail(r.request_id)}>
               <td>{fmtDateTime(r.ts_start)}</td>
               <td>{r.model}</td>
               <td>{r.endpoint}</td>
+              <td className="muted" title={p.inferred ? '按端点推断（该记录早于 api_path 落库）' : p.path || '该端点未记录路径'}>
+                {p.path || '—'}
+              </td>
               <td className="muted">{r.backend}</td>
               <td>{r.is_stream ? '是' : '否'}</td>
               <td>
@@ -274,7 +331,8 @@ export function Requests() {
               <td title={r.total_tokens != null ? fmtInt(r.total_tokens) : undefined}>{fmtCount(r.total_tokens)}</td>
               <td title={r.cached_tokens != null ? fmtInt(r.cached_tokens) : undefined}>{fmtCount(r.cached_tokens)}</td>
             </tr>
-          ))}
+            );
+          })}
         </tbody>
       </table>
       <div className="pager">

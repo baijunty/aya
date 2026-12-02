@@ -44,6 +44,7 @@ proxy:
   max_upload_bytes: 104857600   # ASR/图片上传上限（100MB）
   log_raw_on_error: true        # 失败请求记录原始请求体/上游错误响应头部（看板详情可见）
   raw_log_max_bytes: 8192       # 原始报文单侧记录上限，超出截断
+                                # chat 请求另恒记请求体前 200 字符（req_content），成功也有，与本开关无关
 
 video:                    # /v1/video 任务制视频生成（可整段省略用缺省值）
   dir: ./data/videos      # 成片落盘目录，缺省 <storage> 同级的 videos/
@@ -283,7 +284,10 @@ backends:
   # tokenizer.json（--tokenizer，必填：Qwen3.5 词表与 sd.cpp 内置 Qwen 词表不同；
   # 取自 OpenMOSS-Team/MOSS-Image-Base 的 tokenizer/tokenizer.json）。
   # 默认 cfg 3.0、discrete 调度（flow shift 5）、20 步；宽高需为 16 的倍数。
-  # 仅文生图，不支持参考图编辑，故不配 -r {ref_image}（/v1/images/edits 的参考图会被忽略）。
+  # 文生图与参考图编辑同一个后端：-r {ref_image} 注入参考图（无参考图自动剔除）；
+  # HQ 编辑另需 vision projector（--llm_vision）和 LoRA（--lora-model-dir + prompt 里的
+  # <lora:…> 标签）——标签由 edit_prefix 提供、{edit_prefix} 占位符仅在带参考图时展开，
+  # 纯文生图不会带上编辑 LoRA。参考图长边建议 ≤1024px。
   - name: moss-image-sdcpp
     type: cli
     command: path/to/sd.cpp/build/bin/sd-cli
@@ -294,14 +298,20 @@ backends:
       - path/to/models/moss-image/flux2-vae.safetensors
       - --llm
       - path/to/models/moss-image/qwen3.5_9b_int8_convrot.safetensors
+      - --llm_vision
+      - path/to/models/moss-image/mmproj-BF16.gguf      # 参考图视觉编码（Qwen3.5-9B mmproj）
       - --tokenizer
       - path/to/models/moss-image/tokenizer.json
+      - --lora-model-dir
+      - path/to/models/moss-image                    # armV5-moss-edit-lora.safetensors 所在目录
       - --cfg-scale
       - "3.0"
       - --offload-to-cpu
       - --mmap
+      - -r
+      - "{ref_image}"
       - -p
-      - "{prompt}"
+      - "{edit_prefix}{prompt}"
       - -n
       - "{negative_prompt}"
       - -W
@@ -314,6 +324,8 @@ backends:
       - "{batch_count}"
       - -o
       - "{output_pattern}"
+    # 仅带参考图（编辑）的请求展开：给 prompt 拼编辑 LoRA 标签；纯文生图不注入
+    edit_prefix: "<lora:armV5-moss-edit-lora:1.0>"
     env:
       LD_LIBRARY_PATH: /opt/rocm/lib:/opt/rocm/core/lib:path/to/sd.cpp/build/bin
       ROCM_PATH: /opt/rocm

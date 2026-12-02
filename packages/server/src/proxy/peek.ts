@@ -13,6 +13,8 @@ export interface PeekedRequest {
   uploadBytes?: number;
   /** 请求体头部原文（截断，供失败排障；maxRawBytes=0 时不捕获） */
   rawHead?: string;
+  /** 正常请求记录的请求体前缀（截断，≤contentChars）；独立于 rawHead：不受 log_raw_on_error 影响 */
+  contentHead?: string;
   /** tts：待合成文本（网关已按 input → prompt → text 归一，转发与 cli 生成共用这一份） */
   input?: string;
   /** tts：网关归一后的音色（body/multipart 的 voice 字段或 ?voice=，自定义音色 id 或 name） */
@@ -25,12 +27,17 @@ export interface PeekedRequest {
 
 const PEEK_MAX = 256 * 1024;
 
+/** chat 请求恒记录的请求体前缀长度（字符）：成功请求也能回查「问了什么」，与 log_raw_on_error 无关 */
+export const CHAT_CONTENT_CHARS = 200;
+
 /** multipart 缓冲上限的兜底值，与 config schema 里 proxy.max_upload_bytes 的默认一致 */
 const DEFAULT_MAX_UPLOAD_BYTES = 104_857_600;
 
 export interface PeekOptions {
-  /** 原始头部捕获上限（字节）；0/缺省 = 不捕获 */
+  /** 原始头部捕获上限（字符）；0/缺省 = 不捕获 */
   maxRawBytes?: number;
+  /** 成功记录的请求体前缀上限（字符）；0/缺省 = 不捕获 */
+  contentChars?: number;
   /** multipart 窥探阶段的缓冲上限（字节）：超限以 413 拒绝，防止超大请求体撑爆内存 */
   maxUploadBytes?: number;
 }
@@ -166,8 +173,17 @@ function peekJson(raw: NodeJS.ReadableStream, opts: PeekOptions): Promise<Peeked
     let parsed: Record<string, unknown> | undefined;
     let scanned: ScannedHead = {};
     const maxRaw = opts.maxRawBytes ?? 0;
+    const maxContent = opts.contentChars ?? 0;
+    // UTF-8 最坏 4 字节/字符：按字符截断就得按字节放大捕获窗口，否则 200 个汉字只捕到 200 字节
+    const captureBudget = Math.max(maxRaw, maxContent * 4);
     const rawChunks: Buffer[] = [];
     let rawSize = 0;
+
+    /** 已捕获的请求体头部（去控制字符后按 limit 个字符截断）；limit=0 表示不记录 */
+    const headOf = (limit: number): string | undefined =>
+      limit > 0 && rawSize > 0
+        ? sanitizeRaw(Buffer.concat(rawChunks).toString('utf8')).slice(0, limit) || undefined
+        : undefined;
 
     const tryParse = (): boolean => {
       try {
@@ -227,15 +243,21 @@ function peekJson(raw: NodeJS.ReadableStream, opts: PeekOptions): Promise<Peeked
         model: h.model,
         stream: h.stream,
         fields,
-        rawHead: rawSize
-          ? sanitizeRaw(Buffer.concat(rawChunks).toString('utf8').slice(0, maxRaw))
-          : undefined,
+        // 取用时才截断：finish() 之后请求体仍在流经本监听器并续填 rawChunks，
+        // 到 forward() 落库（响应结束）时预算内的字节早已到齐——
+        // 客户端分小块慢发（首块只有 100 字节）也不会把前缀记成半句话。
+        get rawHead() {
+          return headOf(maxRaw);
+        },
+        get contentHead() {
+          return headOf(maxContent);
+        },
       });
     };
 
     raw.on('data', (c: Buffer) => {
       out.write(c);
-      if (maxRaw && rawSize < maxRaw) {
+      if (captureBudget && rawSize < captureBudget) {
         rawChunks.push(c);
         rawSize += c.length;
       }
@@ -286,6 +308,8 @@ function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: Pe
   return new Promise((resolve, reject) => {
     const maxBytes = opts.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
     const maxRaw = opts.maxRawBytes ?? 0;
+    const maxContent = opts.contentChars ?? 0;
+    const captureBudget = Math.max(maxRaw, maxContent * 4); // 见 peekJson：字符截断按字节放大
     const prefix: Buffer[] = [];
     let prefixSize = 0;
     const rawChunks: Buffer[] = [];
@@ -303,7 +327,7 @@ function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: Pe
     const onData = (c: Buffer): void => {
       prefix.push(c);
       prefixSize += c.length;
-      if (maxRaw && rawSize < maxRaw) {
+      if (captureBudget && rawSize < captureBudget) {
         rawChunks.push(c);
         rawSize += c.length;
       }
@@ -328,14 +352,14 @@ function peekMultipart(raw: NodeJS.ReadableStream, contentType: string, opts: Pe
       for (const c of prefix) out.write(c);
       if ((raw as Readable).readableEnded) out.end();
       else raw.pipe(out);
+      const bodyHead = rawSize ? sanitizeRaw(Buffer.concat(rawChunks).toString('utf8')) : undefined;
       resolve({
         body: out,
         model,
         fields: { multipart: true, audio_bytes: uploadBytes },
         uploadBytes,
-        rawHead: rawSize
-          ? sanitizeRaw(Buffer.concat(rawChunks).toString('utf8').slice(0, maxRaw))
-          : undefined,
+        rawHead: bodyHead ? bodyHead.slice(0, maxRaw) || undefined : undefined,
+        contentHead: bodyHead && maxContent > 0 ? bodyHead.slice(0, maxContent) : undefined,
       });
     };
 

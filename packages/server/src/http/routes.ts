@@ -20,8 +20,8 @@ import type { StatsStore } from '../stats/store.js';
 import { VoiceStore } from '../voices/store.js';
 import type { AuthManager } from './auth.js';
 import { SessionStore, sessionCookie, sessionCookieHeader } from './sessions.js';
-import { forward, forwardCli, readAll, decodeRefImages, imageExt, type ForwardContext } from '../proxy/forwarder.js';
-import { peekRequest, type PeekedRequest } from '../proxy/peek.js';
+import { forward, forwardCli, readAll, decodeRefImages, imageExt, requestPath, type ForwardContext } from '../proxy/forwarder.js';
+import { CHAT_CONTENT_CHARS, peekRequest, type PeekedRequest } from '../proxy/peek.js';
 import { VideoStore, type VideoTaskRow } from '../video/store.js';
 import { VideoJobManager } from '../video/jobs.js';
 import {
@@ -235,6 +235,8 @@ function recordRejected(o: {
   err: unknown;
   tsStart: number;
   reqRaw?: string;
+  /** chat：请求体前缀（≤200 字符），拦截的请求也留个「问了什么」 */
+  reqContent?: string;
   requestId?: string;
 }): void {
   const { deps } = o;
@@ -251,6 +253,7 @@ function recordRejected(o: {
         (o.req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || o.req.ip || '',
       key_id: o.keyId,
       endpoint: o.endpoint,
+      api_path: requestPath(o.req),
       model: o.model ?? '',
       backend: o.backend ?? '',
       is_stream: false,
@@ -263,6 +266,7 @@ function recordRejected(o: {
       req_bytes: 0,
       resp_bytes: 0,
       req_summary: { intercepted: true },
+      req_content: o.reqContent,
       req_raw: o.reqRaw,
       timeline: { queue: 0, backend_start: 0, backend_ttfb: 0, total: tsEnd - o.tsStart },
     });
@@ -516,6 +520,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
       const tsStart = nowMs();
       let peekedModel: string | undefined;
       let peekedRaw: string | undefined;
+      let peekedContent: string | undefined;
       let routedBackend: string | undefined;
       let enteredForward = false;
       try {
@@ -523,10 +528,13 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
         const pcfg = deps.config().proxy;
         const peeked = await peekRequest(req.raw, contentType, {
           maxRawBytes: pcfg.log_raw_on_error ? pcfg.raw_log_max_bytes : 0,
+          // chat 请求恒记请求体前缀（含正常返回），独立于 log_raw_on_error
+          contentChars: endpoint === 'chat' ? CHAT_CONTENT_CHARS : 0,
           maxUploadBytes: pcfg.max_upload_bytes,
         });
         peekedModel = peeked.model;
         peekedRaw = peeked.rawHead;
+        peekedContent = peeked.contentHead;
         if (!peeked.model) throw AyaErrors.missingModel();
         const { model, backend } = deps.router().route(peeked.model, endpoint);
         routedBackend = backend.name;
@@ -553,6 +561,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
             deps, req, endpoint, keyId,
             model: peekedModel, backend: routedBackend, err, tsStart,
             reqRaw: peekedRaw,
+            reqContent: peekedContent,
           });
         }
         sendError(reply, err);
@@ -739,6 +748,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
         client_addr: (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || req.ip || '',
         key_id: keyId,
         endpoint: 'video',
+        api_path: requestPath(req),
         model: model.name,
         backend: backend.name,
         is_stream: false,

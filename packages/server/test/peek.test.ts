@@ -95,6 +95,25 @@ describe('peekRequest（JSON）', () => {
     const peeked = await peekRequest(Readable.from(Buffer.from('{"messages":[]}')), 'application/json');
     expect(peeked.model).toBeUndefined();
   });
+
+  it('contentChars：成功记录用的请求体前缀，独立于 maxRawBytes', async () => {
+    const body = JSON.stringify({ model: 'm', messages: [{ role: 'user', content: '你好，介绍一下上海' }] });
+    const peeked = await peekRequest(Readable.from(Buffer.from(body, 'utf8')), 'application/json', {
+      contentChars: 24,
+    });
+    // 没开 log_raw_on_error（maxRawBytes=0）也照样留前缀
+    expect(peeked.rawHead).toBeUndefined();
+    expect(peeked.contentHead).toBe(body.slice(0, 24));
+  });
+
+  it('contentChars 按字符计：中文正文分块到达也不会被字节窗口截短', async () => {
+    const body = Buffer.from(
+      JSON.stringify({ model: 'm', messages: [{ role: 'user', content: '中'.repeat(500) }] }),
+      'utf8',
+    );
+    const peeked = await peekRequest(chunked(body, 97), 'application/json', { contentChars: 200 });
+    expect(peeked.contentHead).toBe(body.toString('utf8').slice(0, 200));
+  });
 });
 
 // —— multipart ——
